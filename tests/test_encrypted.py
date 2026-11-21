@@ -2381,3 +2381,14 @@ def test_named_filter_engine_pages_match_independent_controls(method: str, selec
             with pytest.raises(pyropdf.PasswordError):
                 limited.catalog["FixtureNamed"].read()
             _assert_filter_page_matches_clear(limited, 0)
+
+
+@pytest.mark.spec("crypt-filters", "interpret")
+@pytest.mark.parametrize("identity", [None, "editor"])
+@pytest.mark.usefixtures("_pyhanko_oracle")
+def test_public_page_with_restricted_attachment_matches_clear_before_save(identity: str | None) -> None:
+    credential = recipient(identity) if identity is not None else None
+    with pyropdf.open(_filter_engine_pdf("recipient", "attachment"), credential=credential) as doc:
+        _assert_filter_page_matches_clear(doc, 0)
+        doc.pages[0].rotation = 90
+        _assert_filter_page_matches_clear(doc, 90)
