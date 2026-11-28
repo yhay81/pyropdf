@@ -2447,6 +2447,28 @@ pub fn type3_inspect(
     })?
 }
 
+/// Parses a decoded `/ToUnicode` CMap stream into `(code, text)` pairs for
+/// codes below `glyph_count`, bounded by `document`'s budget when provided.
+#[pyfunction(signature = (data, glyph_count, document = None))]
+pub fn parse_tounicode(
+    py: Python<'_>,
+    data: &[u8],
+    glyph_count: u32,
+    document: Option<&_Document>,
+) -> PyResult<Vec<(u16, String)>> {
+    crate::errors::boundary(|| {
+        let budget = match document {
+            Some(document) => {
+                document.document()?;
+                document.call_budget(&[])?
+            }
+            None => Budget::default().share(),
+        };
+        py.detach(|| codec::parse_tounicode(data, glyph_count, &budget))
+            .map_err(|error| store_error(&error))
+    })?
+}
+
 impl Drop for TextBudget {
     fn drop(&mut self) {
         if let Some(start) = self.start {

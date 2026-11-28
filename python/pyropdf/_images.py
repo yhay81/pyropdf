@@ -1263,7 +1263,9 @@ def _transfer(scratch: Document, value: object, depth: int) -> object:
     return value
 
 
-def _inline_pixels(image: InlineImage, selected: dict[str, bool]) -> tuple[str, _Pixels] | str | None:
+def _inline_pixels(
+    image: InlineImage, selected: dict[str, bool], document: Document | None = None
+) -> tuple[str, _Pixels] | str | None:
     """Return an inline image's kind and pixels, why it is not rewritten, or ``None`` when its kind is not selected."""
     entries = image.dictionary
     width, height = entries.get("W", entries.get("Width")), entries.get("H", entries.get("Height"))
@@ -1302,11 +1304,18 @@ def _inline_pixels(image: InlineImage, selected: dict[str, bool]) -> tuple[str, 
         components = 1
     if not isinstance(width, int) or not isinstance(height, int) or components is None:
         return "an inline image of another size"
-    pixels = _inline_decode(image, (width, height, components), lossy=lossy, bitonal=bitonal)
+    pixels = _inline_decode(image, (width, height, components), lossy=lossy, bitonal=bitonal, document=document)
     return (kind, pixels) if isinstance(pixels, _Pixels) else pixels
 
 
-def _inline_decode(image: InlineImage, shape: tuple[int, int, int], *, lossy: bool, bitonal: bool) -> _Pixels | str:
+def _inline_decode(
+    image: InlineImage,
+    shape: tuple[int, int, int],
+    *,
+    lossy: bool,
+    bitonal: bool,
+    document: Document | None = None,
+) -> _Pixels | str:
     """Return an inline image's pixels, or why they are not read."""
     width, height, components = shape
     if lossy:
@@ -1315,7 +1324,7 @@ def _inline_decode(image: InlineImage, shape: tuple[int, int, int], *, lossy: bo
             return "an inline JPEG that does not match its dictionary"
         return pixels
     entries = image.dictionary
-    data = _inline_data(entries.get("F", entries.get("Filter")), image.data)
+    data = _inline_data(entries.get("F", entries.get("Filter")), image.data, document=document)
     stride = (width + 7) // 8 if bitonal else width * components
     if data is None or len(data) < stride * height:
         return "an inline image whose filters a rewrite does not decode"
@@ -1328,7 +1337,7 @@ def _inline_decode(image: InlineImage, shape: tuple[int, int, int], *, lossy: bo
 
 def _rewrite_inline(image: InlineImage, lengths: tuple[float, float], options: _Options, tally: _Tally) -> InlineImage:
     """Return an inline image rewritten as its largest placement and the options say, or ``image`` when it stays."""
-    found = _inline_pixels(image, options.selected)
+    found = _inline_pixels(image, options.selected, options.document)
     if found is None:
         return image
     tally.considered += 1

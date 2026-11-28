@@ -861,105 +861,131 @@ impl Type0Codec {
     }
 
     fn collect_existing_tounicode(&self, budget: &Budget) -> StoreResult<Vec<(u16, String)>> {
-        let mut mapped: BTreeMap<u16, String> = BTreeMap::new();
-        let mut expanded = 0_u64;
-        for entry in &self.to_unicode_entries {
-            budget.poll()?;
-            match entry {
-                ToUnicodeEntry::Bf(range) => {
-                    let end = range.end.min(u32::from(u16::MAX));
-                    if range.start > end {
-                        continue;
-                    }
-                    let count = u64::from(end - range.start) + 1;
-                    expanded = expanded.saturating_add(count);
-                    if expanded > MAX_CMAP_EXPAND {
-                        return Err(StoreError::from(
-                            LimitExceeded::new(LimitCode::InterpretationFuel)
-                                .with_limit(MAX_CMAP_EXPAND)
-                                .with_amount(expanded),
-                        ));
-                    }
-                    budget.charge(LimitCode::InterpretationFuel, count)?;
-                    for offset in 0..count {
-                        if offset.is_multiple_of(256) {
-                            budget.poll()?;
-                        }
-                        let Some(text) = range.dst.decode_at(offset as u32) else {
-                            continue;
-                        };
-                        if text.is_empty() || text == "\0" {
-                            continue;
-                        }
-                        let code = (range.start + offset as u32) as u16;
-                        let extra = match mapped.get(&code) {
-                            None => 48 + text.len() as u64,
-                            Some(prev) => text.len().saturating_sub(prev.len()) as u64,
-                        };
-                        if extra > 0 {
-                            budget.charge(LimitCode::MemorySize, extra)?;
-                        }
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "bounded by u16 code space and charged to MemorySize"
-                        )]
-                        mapped.insert(code, text);
-                    }
+        collect_tounicode_entries(&self.to_unicode_entries, u32::from(u16::MAX), budget)
+    }
+}
+
+/// Parses a PDF `/ToUnicode` CMap stream (`beginbfchar`, `beginbfrange`,
+/// `begincidchar`, `begincidrange`) into sorted `(code, text)` pairs for codes
+/// strictly below `glyph_count`, bounded by `budget` (DESIGN.md F5, F6).
+pub fn parse_tounicode(
+    data: &[u8],
+    glyph_count: u32,
+    budget: &Budget,
+) -> StoreResult<Vec<(u16, String)>> {
+    if glyph_count == 0 || data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tables = parse_cmap_tables(data, true, budget)?;
+    let max_code = glyph_count.saturating_sub(1).min(u32::from(u16::MAX));
+    collect_tounicode_entries(&tables.to_unicode_entries, max_code, budget)
+}
+
+fn collect_tounicode_entries(
+    entries: &[ToUnicodeEntry],
+    max_code: u32,
+    budget: &Budget,
+) -> StoreResult<Vec<(u16, String)>> {
+    let mut mapped: BTreeMap<u16, String> = BTreeMap::new();
+    let mut expanded = 0_u64;
+    for entry in entries {
+        budget.poll()?;
+        match entry {
+            ToUnicodeEntry::Bf(range) => {
+                let end = range.end.min(max_code);
+                if range.start > end {
+                    continue;
                 }
-                ToUnicodeEntry::Cid(range) => {
-                    let end = range.end.min(u32::from(u16::MAX));
-                    if range.start > end {
+                let count = u64::from(end - range.start) + 1;
+                expanded = expanded.saturating_add(count);
+                if expanded > MAX_CMAP_EXPAND {
+                    return Err(StoreError::from(
+                        LimitExceeded::new(LimitCode::InterpretationFuel)
+                            .with_limit(MAX_CMAP_EXPAND)
+                            .with_amount(expanded),
+                    ));
+                }
+                budget.charge(LimitCode::InterpretationFuel, count)?;
+                for offset in 0..count {
+                    if offset.is_multiple_of(256) {
+                        budget.poll()?;
+                    }
+                    let Some(text) = range.dst.decode_at(offset as u32) else {
+                        continue;
+                    };
+                    if text.is_empty() || text == "\0" {
                         continue;
                     }
-                    let count = u64::from(end - range.start) + 1;
-                    expanded = expanded.saturating_add(count);
-                    if expanded > MAX_CMAP_EXPAND {
-                        return Err(StoreError::from(
-                            LimitExceeded::new(LimitCode::InterpretationFuel)
-                                .with_limit(MAX_CMAP_EXPAND)
-                                .with_amount(expanded),
-                        ));
+                    let code = (range.start + offset as u32) as u16;
+                    let extra = match mapped.get(&code) {
+                        None => 48 + text.len() as u64,
+                        Some(prev) => text.len().saturating_sub(prev.len()) as u64,
+                    };
+                    if extra > 0 {
+                        budget.charge(LimitCode::MemorySize, extra)?;
                     }
-                    budget.charge(LimitCode::InterpretationFuel, count)?;
-                    for offset in 0..count {
-                        if offset.is_multiple_of(256) {
-                            budget.poll()?;
-                        }
-                        let Some(ch) = range
-                            .cid_start
-                            .checked_add(offset as u32)
-                            .and_then(char::from_u32)
-                        else {
-                            continue;
-                        };
-                        if ch == '\0' {
-                            continue;
-                        }
-                        let code = (range.start + offset as u32) as u16;
-                        let text = ch.to_string();
-                        let extra = match mapped.get(&code) {
-                            None => 48 + text.len() as u64,
-                            Some(prev) => text.len().saturating_sub(prev.len()) as u64,
-                        };
-                        if extra > 0 {
-                            budget.charge(LimitCode::MemorySize, extra)?;
-                        }
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "bounded by u16 code space and charged to MemorySize"
-                        )]
-                        mapped.insert(code, text);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "bounded by u16 code space and charged to MemorySize"
+                    )]
+                    mapped.insert(code, text);
+                }
+            }
+            ToUnicodeEntry::Cid(range) => {
+                let end = range.end.min(max_code);
+                if range.start > end {
+                    continue;
+                }
+                let count = u64::from(end - range.start) + 1;
+                expanded = expanded.saturating_add(count);
+                if expanded > MAX_CMAP_EXPAND {
+                    return Err(StoreError::from(
+                        LimitExceeded::new(LimitCode::InterpretationFuel)
+                            .with_limit(MAX_CMAP_EXPAND)
+                            .with_amount(expanded),
+                    ));
+                }
+                budget.charge(LimitCode::InterpretationFuel, count)?;
+                for offset in 0..count {
+                    if offset.is_multiple_of(256) {
+                        budget.poll()?;
                     }
+                    let Some(ch) = range
+                        .cid_start
+                        .checked_add(offset as u32)
+                        .and_then(char::from_u32)
+                    else {
+                        continue;
+                    };
+                    if ch == '\0' {
+                        continue;
+                    }
+                    let code = (range.start + offset as u32) as u16;
+                    let text = ch.to_string();
+                    let extra = match mapped.get(&code) {
+                        None => 48 + text.len() as u64,
+                        Some(prev) => text.len().saturating_sub(prev.len()) as u64,
+                    };
+                    if extra > 0 {
+                        budget.charge(LimitCode::MemorySize, extra)?;
+                    }
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "bounded by u16 code space and charged to MemorySize"
+                    )]
+                    mapped.insert(code, text);
                 }
             }
         }
-        let mut out: BudgetVec<'_, (u16, String)> = BudgetVec::new(budget);
-        for (code, text) in mapped {
-            out.try_push((code, text))?;
-        }
-        Ok(out.into_vec())
     }
+    let mut out: BudgetVec<'_, (u16, String)> = BudgetVec::new(budget);
+    for (code, text) in mapped {
+        out.try_push((code, text))?;
+    }
+    Ok(out.into_vec())
+}
 
+impl Type0Codec {
     fn read_code(&self, bytes: &[u8], offset: usize) -> (u32, usize, u32) {
         let remaining = bytes.len().saturating_sub(offset);
         let max_len = remaining.min(4);
@@ -4977,5 +5003,53 @@ mod tests {
         let rt = codec.decode_strings(&[&encoded], &budget).unwrap();
         let rt_text: String = rt[0].iter().map(|c| c.text.as_str()).collect();
         assert_eq!(rt_text, "東京");
+    }
+
+    #[test]
+    fn parse_tounicode_handles_bfchar_bfrange_comments_surrogates_and_budget() {
+        let cmap = br#"
+/CIDInit /ProcSet findresource begin
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+% comment inside ToUnicode
+2 beginbfchar
+<0001> <0041> % A
+<0002> <D83DDE00> % grinning face U+1F600
+endbfchar
+2 beginbfrange
+<0003> <0005> <0061>
+<0006> <0007> [<00660069> <65E5>]
+endbfrange
+endcmap
+end
+"#;
+        let budget = Budget::default();
+        let mapped = parse_tounicode(cmap, 7, &budget).unwrap();
+        assert_eq!(
+            mapped,
+            vec![
+                (1, "A".to_owned()),
+                (2, "\u{1F600}".to_owned()),
+                (3, "a".to_owned()),
+                (4, "b".to_owned()),
+                (5, "c".to_owned()),
+                (6, "fi".to_owned()),
+            ]
+        );
+        // Code 7 is included when glyph_count > 7.
+        let all = parse_tounicode(cmap, 8, &budget).unwrap();
+        assert_eq!(all.last(), Some(&(7, "日".to_owned())));
+
+        let tight = Budget::default().with_limit(LimitCode::InterpretationFuel, Some(2));
+        assert_eq!(
+            parse_tounicode(cmap, 8, &tight)
+                .unwrap_err()
+                .limit()
+                .unwrap()
+                .code(),
+            LimitCode::InterpretationFuel
+        );
     }
 }
