@@ -247,7 +247,7 @@ def _size_fixture(directory: Path, size: int, abi: str = "abi3", *, notice: str 
 
     def write(padding: int) -> None:
         with ZipFile(path, "w") as archive:
-            # The extension alone expands beyond the 9 MiB budget.
+            # The uncompressed extension exceeds 9 MiB to verify compressed-size reporting.
             archive.writestr("pyropdf/_core.pyd", bytes(10 * 1024**2), ZIP_DEFLATED)
             archive.writestr(
                 f"{info}/METADATA", "License-Expression: MIT\n" + "".join(f"License-File: {n}\n" for n in licenses)
@@ -287,15 +287,30 @@ def test_compressed_wheel_limits_and_pr_justification(
     tool()
     report = json.loads(capsys.readouterr().out)
     assert (report["growth_bytes"], report["justification"]) == (262_145, reason)
-    _size_fixture(head, 9 * mib + 1)
-    with pytest.raises(ValueError, match="9 MiB"):
-        tool()
 
-    # A repair must be able to bring an already oversized release back under the cap.
-    capsys.readouterr()
-    _size_fixture(base, 9 * mib + 128 * 1024)
-    _size_fixture(head, 9 * mib - 64 * 1024)
+    # Native abi3 wheels have no absolute cap (#1287); PR growth still requires justification above 0.25 MiB.
     monkeypatch.delenv("PR_BODY")
+    _size_fixture(head, 10 * mib)
+    _size_fixture(base, 10 * mib - mib // 4)
+    tool()
+    report = json.loads(capsys.readouterr().out)
+    assert report["head"]["size_mib"] == 10.0
+    assert report["growth_bytes"] == 262_144
+
+    _size_fixture(base, 10 * mib - mib // 4 - 1)
+    with pytest.raises(ValueError, match="Wheel growth justification"):
+        tool()
+    capsys.readouterr()
+
+    # Release checks without --base report size and validate notices even above 9 MiB.
+    monkeypatch.setattr(sys, "argv", ["wheel_size", str(head), "--abi", "abi3"])
+    tool()
+    assert json.loads(capsys.readouterr().out)["head"]["size_bytes"] == 10 * mib
+
+    # Negative growth reports cleanly without justification.
+    monkeypatch.setattr(sys, "argv", ["wheel_size", str(head), "--abi", "abi3", "--base", str(base)])
+    _size_fixture(base, 10 * mib + 128 * 1024)
+    _size_fixture(head, 10 * mib - 64 * 1024)
     tool()
     assert json.loads(capsys.readouterr().out)["growth_bytes"] == -192 * 1024
 
