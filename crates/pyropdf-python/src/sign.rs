@@ -456,6 +456,26 @@ pub fn signature_read<'py>(
     })?
 }
 
+/// Reads the encapsulated RFC 3161 `TSTInfo` of a CMS `TimeStampToken`,
+/// returning `(tst_info_der, imprint_digest, hashed_message, gen_time_secs)`.
+#[pyfunction]
+pub fn rfc3161_tst_info<'py>(
+    py: Python<'py>,
+    contents: &[u8],
+) -> PyResult<(Bound<'py, PyBytes>, String, Bound<'py, PyBytes>, u64)> {
+    crate::errors::boundary(|| {
+        let tst = py
+            .detach(|| sign::verify::read_tst_info(contents))
+            .map_err(sign_error)?;
+        Ok((
+            PyBytes::new(py, &tst.der),
+            tst.digest,
+            PyBytes::new(py, &tst.hashed_message),
+            tst.time,
+        ))
+    })?
+}
+
 /// Reads a DER certificate: subject, DER subject and issuer, validity, its
 /// check by the issuer (without the issuer's key), and its own key.
 #[pyfunction]

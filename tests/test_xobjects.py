@@ -8,6 +8,8 @@ import sys
 import zlib
 from pathlib import Path
 
+import pytest
+
 import pyropdf
 from pyropdf import Dictionary, Name, Operations, Stream
 from pyropdf._xobjects import (
@@ -107,6 +109,23 @@ def test_inline_data_decodes_supported_filters_and_bounds_flate() -> None:
     decoded = _inline_data(Name("Fl"), oversized)
     assert decoded is not None
     assert len(decoded) == _MAX_INLINE_FLATE_BYTES
+
+    assert _inline_data(Name("A85"), b"z~>") == b"\x00\x00\x00\x00"
+    assert _inline_data(Name("A85"), b"!~>") is None
+    assert _inline_data(Name("A85"), b"!z~>") is None
+    assert _inline_data(Name("A85"), b"s8W-!~>") == b"\xff\xff\xff\xff"
+    assert _inline_data(Name("A85"), b's8W-"~>') is None
+    assert _inline_data((Name("Fl"), "not-a-name"), zlib.compress(payload)) is None
+
+    limited = pyropdf.Document(limits=pyropdf.DocumentLimits(max_decompressed_size=1024))
+    with pytest.raises(pyropdf.LimitError) as exc_info:
+        _inline_data(Name("Fl"), oversized, document=limited)
+    assert exc_info.value.code == "decompressed_size"
+
+    total_limited = pyropdf.Document(limits=pyropdf.DocumentLimits(max_total_decompressed_size=2048))
+    with pytest.raises(pyropdf.LimitError) as exc_info:
+        _inline_data(Name("Fl"), oversized, document=total_limited)
+    assert exc_info.value.code == "total_decompressed_size"
 
 
 def test_resources_and_sub_follow_bounded_ancestors() -> None:

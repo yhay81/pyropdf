@@ -250,3 +250,37 @@ fn placeholder_find_refuses_overflowing_reserve_without_panicking() {
         Err(Error::Placeholder(_))
     ));
 }
+
+#[test]
+fn read_tst_info_rejects_malformed_and_non_tst_inputs() {
+    assert!(matches!(verify::read_tst_info(b""), Err(Error::Invalid(_))));
+    assert!(matches!(
+        verify::read_tst_info(b"\x30\x03\x02\x01\x00"),
+        Err(Error::Invalid(_))
+    ));
+    // A valid regular CMS SignedData carrying detached data holds no TSTInfo.
+    let reserve = 2048;
+    let mut data = document(reserve);
+    let contents = Placeholder::find(&data, reserve)
+        .expect("a placeholder")
+        .contents;
+    let signer_key = key();
+    sign(
+        &mut data,
+        reserve,
+        &chain(),
+        |attributes| Ok::<_, ()>(signer_key.sign(attributes)),
+        None::<Stamp>,
+    )
+    .expect("a signature");
+    let hex = std::str::from_utf8(&data[contents.start + 1..contents.end - 1]).expect("ASCII");
+    let cms: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16))
+        .collect::<Result<_, _>>()
+        .expect("hex");
+    assert!(matches!(
+        verify::read_tst_info(&cms),
+        Err(Error::Invalid(_))
+    ));
+}

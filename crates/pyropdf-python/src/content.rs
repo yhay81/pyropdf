@@ -97,6 +97,50 @@ pub fn page_operations<'py>(
     })?
 }
 
+/// Decodes inline image `data` through `filters` (`AHx`/`ASCIIHexDecode`,
+/// `A85`/`ASCII85Decode`, `Fl`/`FlateDecode`) under `document`'s decode budget
+/// (or default limits when `document` is `None`). Returns `None` when a filter
+/// is unsupported or the encoded stream is malformed.
+#[pyfunction]
+#[pyo3(signature = (filters, data, max_flate_bytes = None, document = None))]
+pub fn decode_inline_image<'py>(
+    py: Python<'py>,
+    filters: Vec<Vec<u8>>,
+    data: &[u8],
+    max_flate_bytes: Option<usize>,
+    document: Option<&_Document>,
+) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    crate::errors::boundary(|| {
+        let budget = match document {
+            Some(document) => {
+                document.document()?;
+                document.call_budget(&[])?
+            }
+            None => Budget::default().share(),
+        };
+        let mut names = BudgetVec::new(&budget);
+        names
+            .try_reserve_exact(filters.len())
+            .map_err(|e| limit_error(&e))?;
+        for filter in &filters {
+            names
+                .try_push(filter.as_slice())
+                .map_err(|e| limit_error(&e))?;
+        }
+        let decoded = py
+            .detach(|| {
+                pyropdf_store::value::decode_inline_filters(
+                    names.as_slice(),
+                    data,
+                    max_flate_bytes,
+                    &budget,
+                )
+            })
+            .map_err(|e| store_error(&e))?;
+        Ok(decoded.map(|bytes| PyBytes::new(py, &bytes)))
+    })?
+}
+
 /// Returns the operations in the tagged form.
 #[expect(
     clippy::disallowed_methods,

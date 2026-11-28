@@ -422,3 +422,31 @@ def test_an_undone_registration_is_written_again() -> None:
     assert first not in document.objects
     second = _register(document, font, cache)
     assert isinstance(document.objects[second], pyropdf.Dictionary)
+
+
+def test_mapped_parses_bfrange_comments_and_surrogates() -> None:
+    document = pyropdf.Document()
+    cmap = (
+        b"/CIDInit /ProcSet findresource begin\n"
+        b"begincmap\n"
+        b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        b"% comment\n"
+        b"2 beginbfchar\n<0001> <0041>\n<0002> <D83DDE00>\nendbfchar\n"
+        b"2 beginbfrange\n"
+        b"<0003> <0005> <0061>\n"
+        b"<0006> <0007> [<00660069> <65E5>]\n"
+        b"endbfrange\n"
+        b"endcmap\nend\n"
+    )
+    xref = document.objects.add_stream(cmap)
+    stream = document.objects[xref]
+    assert isinstance(stream, pyropdf.Stream)
+    assert _fonts._mapped(stream, 7) == {  # noqa: SLF001
+        1: "A",
+        2: "\U0001f600",
+        3: "a",
+        4: "b",
+        5: "c",
+        6: "fi",
+    }
+    assert _fonts._mapped(stream, 8)[7] == "日"  # noqa: SLF001

@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
-import zlib
 from typing import TYPE_CHECKING
 
 from pyropdf import _core
@@ -30,37 +27,24 @@ _MAX_RESOURCE_ANCESTORS = 64
 _MAX_INLINE_FLATE_BYTES = _MAX_INLINE_PIXELS * 4
 #: Stream dictionary entries that a copied stream sets from its new data.
 _STREAM_KEYS = frozenset({"Length", "Filter", "DecodeParms", "DL"})
-#: Inline image filter names and abbreviations that recoloring and image rewriting decode.
-_INLINE_FILTERS = {
-    "AHx": "hex",
-    "ASCIIHexDecode": "hex",
-    "A85": "a85",
-    "ASCII85Decode": "a85",
-    "Fl": "flate",
-    "FlateDecode": "flate",
-}
 
 
-def _inline_data(filters: object, data: bytes) -> bytes | None:
+def _inline_data(
+    filters: object,
+    data: bytes,
+    *,
+    document: Document | None = None,
+    max_bytes: int | None = _MAX_INLINE_FLATE_BYTES,
+) -> bytes | None:
     """Decode an inline image's ``data`` through ``filters``, or return ``None`` when unsupported or invalid."""
     names = [filters] if isinstance(filters, Name) else list(filters) if isinstance(filters, tuple) else []
     if filters is not None and not names:
         return None
-    try:
-        for name in names:
-            kind = _INLINE_FILTERS.get(str(name))
-            if kind == "hex":
-                text = bytes(byte for byte in data.split(b">", 1)[0] if byte not in b" \t\r\n\f\x00")
-                data = binascii.unhexlify(text + b"0" * (len(text) % 2))
-            elif kind == "a85":
-                data = base64.a85decode(data.split(b"~>", 1)[0], ignorechars=b" \t\r\n\f\x00")
-            elif kind == "flate":
-                data = zlib.decompressobj().decompress(data, _MAX_INLINE_FLATE_BYTES)
-            else:
-                return None
-    except (ValueError, zlib.error):
+    if not all(isinstance(name, Name) for name in names):
         return None
-    return data
+    raw_filters = [str(name).encode("utf-8", "surrogateescape") for name in names]
+    core = None if document is None else document._core()  # noqa: SLF001
+    return _core.decode_inline_image(raw_filters, data, max_bytes, core)
 
 
 def _resources(page: Page) -> Dictionary | None:

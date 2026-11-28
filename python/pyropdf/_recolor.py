@@ -779,7 +779,7 @@ class _Recoloring:
             return image
         width, height = entries.get("W", entries.get("Width")), entries.get("H", entries.get("Height"))
         bits = entries.get("BPC", entries.get("BitsPerComponent"))
-        data = _inline_data(entries.get("F", entries.get("Filter")), image.data)
+        data = _inline_data(entries.get("F", entries.get("Filter")), image.data, document=self.document)
         if (
             data is None
             or any(key in entries for key in ("D", "Decode", "DP", "DecodeParms"))

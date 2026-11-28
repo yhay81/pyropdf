@@ -71,7 +71,7 @@ mod _core {
     #[pymodule_export]
     use super::check::structural_check;
     #[pymodule_export]
-    use super::content::{page_operations, parse_operations};
+    use super::content::{decode_inline_image, page_operations, parse_operations};
     #[pymodule_export]
     use super::document::{
         _Document, document_header_version, page_result_counts, preflight_counts, probe, web_limits,
@@ -86,8 +86,9 @@ mod _core {
     #[pymodule_export]
     use super::fonts::{
         _Font, _FontFile, layout_rich_text, layout_text_fallback, mark_font_subset,
-        set_fallback_faces, shape_text_fallback, subset_font_program, type0_decode, type0_encode,
-        type0_inspect, type3_codes, type3_draw, type3_inspect, used_glyphs,
+        parse_tounicode, set_fallback_faces, shape_text_fallback, subset_font_program,
+        type0_decode, type0_encode, type0_inspect, type3_codes, type3_draw, type3_inspect,
+        used_glyphs,
     };
     #[pymodule_export]
     use super::forms::{
@@ -152,8 +153,8 @@ mod _core {
     use super::shadings::{CanvasShadings, canvas_gradient, canvas_gradient_pattern};
     #[pymodule_export]
     use super::sign::{
-        _Signer, begin_signing, certificate_read, document_file, sign_document, signature_read,
-        timestamp_document, verify_ecdsa,
+        _Signer, begin_signing, certificate_read, document_file, rfc3161_tst_info, sign_document,
+        signature_read, timestamp_document, verify_ecdsa,
     };
     #[pymodule_export]
     use super::text::{

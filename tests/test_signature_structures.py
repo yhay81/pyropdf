@@ -1677,3 +1677,47 @@ def test_malformed_existing_field_lock_refuses_without_changes(pki: LocalPki, lo
         with pytest.raises(ValueError, match="Lock"):
             doc.sign("External", pki.signer)
         assert doc.to_bytes(incremental=True) == before
+
+
+def test_parse_rfc3161_tst_info_handles_padding_fractions_and_malformed_der(pki: LocalPki) -> None:
+    from pyropdf._signature_structures import parse_rfc3161_tst_info  # noqa: PLC0415
+
+    digest = hashlib.sha256(b"payload").digest()
+    token = _build_ecdsa_timestamp_token(pki.tsa_key, pki.tsa_cert, pki.root, digest, "sha256")
+    tst_der, alg, hashed, when = parse_rfc3161_tst_info(token + b"\x00" * 64)
+    assert tst_der
+    assert alg == "sha256"
+    assert hashed == digest
+    assert when.tzinfo is UTC
+
+    # Construct a minimal SignedData wrapping a TSTInfo with fractional GeneralizedTime.
+    sha256_alg_id = _der_tlv(0x30, _der_oid("2.16.840.1.101.3.4.2.1"))
+    imprint = _der_tlv(0x30, sha256_alg_id + _der_tlv(0x04, digest))
+    tst_info = _der_tlv(
+        0x30,
+        _der_int(1) + _der_oid("1.2.3.4.1") + imprint + _der_int(42) + _der_tlv(0x18, b"20260410123456.789Z"),
+    )
+    encap = _der_tlv(0x30, _der_oid("1.2.840.113549.1.9.16.1.4") + _der_tlv(0xA0, _der_tlv(0x04, tst_info)))
+    signed_data = _der_tlv(0x30, _der_int(3) + _der_tlv(0x31, sha256_alg_id) + encap + _der_tlv(0x31, b""))
+    fractional_token = _der_tlv(0x30, _der_oid("1.2.840.113549.1.7.2") + _der_tlv(0xA0, signed_data))
+    got_der, got_alg, got_hash, got_time = parse_rfc3161_tst_info(fractional_token + b"\x00" * 16)
+    assert (got_der, got_alg, got_hash) == (tst_info, "sha256", digest)
+    assert got_time == datetime(2026, 4, 10, 12, 34, 56, tzinfo=UTC)
+
+    wrong_econtent = _der_tlv(
+        0x30,
+        _der_oid("1.2.840.113549.1.7.2")
+        + _der_tlv(
+            0xA0,
+            _der_tlv(
+                0x30,
+                _der_int(3)
+                + _der_tlv(0x31, sha256_alg_id)
+                + _der_tlv(0x30, _der_oid("1.2.840.113549.1.7.1"))
+                + _der_tlv(0x31, b""),
+            ),
+        ),
+    )
+    for bad in (b"", b"\x30\x03\x02\x01\x00", wrong_econtent):
+        with pytest.raises(ValueError, match=r"time-stamp|TSTInfo|SignedData|DER"):
+            parse_rfc3161_tst_info(bad)

@@ -432,22 +432,40 @@ fn signed_data(data: &[u8], outer: bool) -> Result<Signed, Error> {
     })
 }
 
-fn token(signer_info: &SignerInfo) -> Result<Option<TimeStamp>, Error> {
-    let Some(value) = signer_info
-        .unsigned_attrs
-        .iter()
-        .flat_map(|set| set.iter())
-        .find_map(|attribute| {
-            (attribute.oid == TIME_STAMP_TOKEN)
-                .then(|| attribute.values.iter().next())
-                .flatten()
-        })
-    else {
-        return Ok(None);
-    };
-    let data = value.to_der().map_err(invalid("the time-stamp token"))?;
-    let signed = signed_data(&data, false)?;
-    let info = ContentInfo::from_der(&data).map_err(invalid("the time-stamp token"))?;
+/// Parsed fields of an RFC 3161 `TSTInfo` inside a CMS `TimeStampToken`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TstInfo {
+    /// The DER-encoded `TSTInfo` bytes from `encapContentInfo.eContent`.
+    pub der: Vec<u8>,
+    /// The `messageImprint` digest algorithm as `hashlib` spells it, or its
+    /// dotted OID.
+    pub digest: String,
+    /// The `messageImprint.hashedMessage` digest bytes.
+    pub hashed_message: Vec<u8>,
+    /// The `genTime` timestamp in seconds since 1970 (UTC, fractional seconds
+    /// dropped).
+    pub time: u64,
+}
+
+/// Reads the encapsulated RFC 3161 `TSTInfo` of a CMS `TimeStampToken`,
+/// trailing zero padding allowed (as in `/DocTimeStamp` `/Contents`).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when `contents` is not a CMS `SignedData` holding a
+/// valid `TSTInfo`.
+pub fn read_tst_info(contents: &[u8]) -> Result<TstInfo, Error> {
+    let length = der_length(contents).unwrap_or(contents.len());
+    extract_tst_info(&contents[..length.min(contents.len())])
+}
+
+fn extract_tst_info(data: &[u8]) -> Result<TstInfo, Error> {
+    let info = ContentInfo::from_der(data).map_err(invalid("the time-stamp token"))?;
+    if info.content_type != ID_SIGNED_DATA {
+        return Err(Error::Invalid(
+            "the time-stamp token is not a CMS SignedData".to_owned(),
+        ));
+    }
     let content = info
         .content
         .decode_as::<SignedData>()
@@ -479,9 +497,10 @@ fn token(signer_info: &SignerInfo) -> Result<Option<TimeStamp>, Error> {
         clippy::disallowed_methods,
         reason = "a copy of the message imprint of the TSTInfo, which the caller holds"
     )]
-    let (algorithm, hashed) =
+    let (algorithm, hashed_message) =
         Vec::<Any>::from_der(&imprint.to_der().map_err(invalid("the imprint"))?)
             .ok()
+            .filter(|parts| parts.len() == 2)
             .and_then(|parts| {
                 let algorithm = parts
                     .first()?
@@ -498,12 +517,36 @@ fn token(signer_info: &SignerInfo) -> Result<Option<TimeStamp>, Error> {
         .filter(|field| der::Tagged::tag(*field) == der::Tag::GeneralizedTime)
         .and_then(|field| generalized_time(field.value()))
         .ok_or_else(|| Error::Invalid("the TSTInfo holds no time".to_owned()))?;
-    let stamped = super::digest_named(&digest_name(algorithm), &[signer_info.signature.as_bytes()]);
+    Ok(TstInfo {
+        der: tst_info,
+        digest: digest_name(algorithm),
+        hashed_message,
+        time,
+    })
+}
+
+fn token(signer_info: &SignerInfo) -> Result<Option<TimeStamp>, Error> {
+    let Some(value) = signer_info
+        .unsigned_attrs
+        .iter()
+        .flat_map(|set| set.iter())
+        .find_map(|attribute| {
+            (attribute.oid == TIME_STAMP_TOKEN)
+                .then(|| attribute.values.iter().next())
+                .flatten()
+        })
+    else {
+        return Ok(None);
+    };
+    let data = value.to_der().map_err(invalid("the time-stamp token"))?;
+    let signed = signed_data(&data, false)?;
+    let tst = extract_tst_info(&data)?;
+    let stamped = super::digest_named(&tst.digest, &[signer_info.signature.as_bytes()]);
     Ok(Some(TimeStamp {
         signed,
-        tst_info,
-        time,
-        imprint: stamped.is_some_and(|digest| digest == hashed),
+        tst_info: tst.der,
+        time: tst.time,
+        imprint: stamped.is_some_and(|digest| digest == tst.hashed_message),
     }))
 }
 

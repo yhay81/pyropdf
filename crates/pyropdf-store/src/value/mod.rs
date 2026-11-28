@@ -34,7 +34,7 @@ use std::fmt;
 
 pub use bytes::Bytes;
 pub(crate) use copy::{copy_array_for_edit, copy_dict_for_edit, copy_for_edit};
-pub use filters::FilterLookup;
+pub use filters::{FilterLookup, decode_inline_filters};
 pub use read::MAX_NESTING;
 #[cfg(test)]
 pub(crate) use read::PARSES;

@@ -567,8 +567,6 @@ _MAX_MAPPED_UNITS = 256
 #: face draws apart from its letter: WORD JOINER, invisible and no word break.
 #: A reader that ignores ``/ActualText`` reads it, not the CID as a code.
 _NO_TEXT = "\u2060"
-_BFCHAR = re.compile(rb"<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]*)>")
-_BFCHAR_BLOCKS = re.compile(rb"beginbfchar(.*?)endbfchar", re.DOTALL)
 _CMAP_HEAD = b"""/CIDInit /ProcSet findresource begin
 12 dict begin
 begincmap
@@ -1235,15 +1233,11 @@ def _widths2(descendant: Dictionary, glyph_count: int) -> dict[int, tuple[float,
 
 
 def _mapped(stream: Stream, glyph_count: int) -> dict[int, str]:
-    """Return the texts that a ToUnicode stream's ``bfchar`` entries map glyphs to."""
-    mapped: dict[int, str] = {}
+    """Return the texts that a ToUnicode stream maps glyphs to."""
+    if glyph_count <= 0:
+        return {}
     data = stream.read()
-    for block in _BFCHAR_BLOCKS.findall(data):
-        for code, text in _BFCHAR.findall(block):
-            glyph = int(code, 16)
-            if glyph < glyph_count and len(text) % 4 == 0:
-                mapped[glyph] = bytes.fromhex(text.decode()).decode("utf-16-be", "surrogatepass")
-    return mapped
+    return dict(_core.parse_tounicode(data, min(glyph_count, _UINT32_MAX), stream._core()))  # noqa: SLF001
 
 
 def _metric_num(value: float) -> int | float:
