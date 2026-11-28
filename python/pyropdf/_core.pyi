@@ -1081,6 +1081,22 @@ def decode_inline_image(
     document: _Document | None = None,
 ) -> bytes | None: ...
 def page_operations(document: _Document, number: int, generation: int, /) -> tuple[list[Any], bytes] | None: ...
+def page_uses_transparency(document: _Document, number: int, generation: int, /) -> bool | None: ...
+def clean_page(
+    document: _Document, number: int, generation: int, annotations: bool, max_appearances: int, /
+) -> bool: ...
+def clean_document(document: _Document, annotations: bool, max_appearances: int, /) -> dict[int, list[int]]: ...
+def sanitize_document(
+    document: _Document,
+    javascript: bool,
+    actions: bool,
+    attachments: bool,
+    metadata: bool,
+    comments: bool,
+    hidden_text: bool,
+    max_forms: int,
+    /,
+) -> dict[str, int]: ...
 def page_content(
     document: _Document | _PageSnapshot,
     number: int,

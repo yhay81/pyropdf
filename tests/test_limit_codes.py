@@ -408,8 +408,6 @@ def test_every_python_limit_error_site_uses_a_registered_code() -> None:
         "page_label_text_size",
         "page_label_tree_depth",
         "page_label_tree_edges",
-        "sanitize_action_chain",
-        "sanitize_forms",
     }.issubset(all_codes)
 
 
