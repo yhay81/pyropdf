@@ -6,9 +6,11 @@ mod curve;
 pub use curve::{CurveStep, DeviceCurve, apply_black_tables};
 mod encode;
 pub mod fax;
+pub mod headers;
 pub mod images;
 pub mod jpx;
 mod ops;
+pub mod samples;
 #[cfg(test)]
 mod tests;
 
@@ -18,10 +20,12 @@ pub use encode::{
     Bounded, BudgetedPngOutput, EncodeError, Encoding, FORMATS, encode, encode_png, format_of,
     recolor_samples,
 };
+pub use headers::{encoded_image_size, jp2_exif, jpeg_frame, jpx_size, png_size};
 pub use ops::{
     Projection, add_alpha, color_runs, convert, crop, decode, device_samples, drop_alpha, fill,
     flip, gamma_table, invert, luma, map_colors, rotate, scale, tint_table, warp,
 };
+pub use samples::{nearest_resample, pack_samples, unmatte_samples, unpack_samples};
 
 /// The most pixels of a decoded image or a scaled pixmap, as rendering
 /// bounds one raster.

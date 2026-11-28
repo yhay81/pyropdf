@@ -289,3 +289,53 @@ def test_decoding_is_bounded_by_the_document_limits() -> None:
     with pytest.raises(pyropdf.LimitError) as caught:
         image.pixmap()
     assert caught.value.code == "total_decompressed_size"
+
+
+def test_rust_image_headers_and_pixel_helpers_preserve_semantics() -> None:
+    from pyropdf import _core, _images  # noqa: PLC0415
+
+    # Header sizes for PNG, JPEG, JP2 Exif, and unknown format
+    assert _images._encoded_image_size(_png(alpha=False)) == (WIDTH, HEIGHT)  # noqa: SLF001
+    assert _images._encoded_image_size(_jpeg()) == (WIDTH, HEIGHT)  # noqa: SLF001
+    assert _images._encoded_image_size(b"GIF89a") is None  # noqa: SLF001
+    with pytest.raises(ValueError, match="IHDR"):
+        _images._encoded_image_size(b"\x89PNG\r\n\x1a\nshort")  # noqa: SLF001
+
+    exif_payload = b"JpgTiffExif->JP2Exif\x00\x00II*\x00"
+    jp2_uuid = len(exif_payload) + 8
+    jp2 = _images._JP2_SIGNATURE + jp2_uuid.to_bytes(4, "big") + b"uuid" + exif_payload  # noqa: SLF001
+    assert _images._jp2_exif_bytes(jp2) == b"II*\x00"  # noqa: SLF001
+
+    # 1, 2, 4, 8-bit pack/unpack roundtrips and 16-bit high-byte extraction
+    for bits in (1, 2, 4, 8):
+        top = (1 << bits) - 1
+        values = bytes((index * 3 + 1) % (top + 1) for index in range(15))
+        packed = _images._pack(values, 5, bits)  # noqa: SLF001
+        doc = image_document(
+            packed,
+            pages=1,
+            extra={"Width": 5, "Height": 3, "BitsPerComponent": bits, "ColorSpace": Name("DeviceGray")},
+        )
+        item = doc.pages[0].images()[0].item
+        assert _images._unpack(packed, item, keep=True) == values  # noqa: SLF001
+        if bits < 8:
+            scale = 255 // top
+            assert _images._unpack(packed, item, keep=False) == bytes(v * scale for v in values)  # noqa: SLF001
+
+    assert _core.unpack_image_samples(b"\x12\x34\xab\xcd", 2, 1, 1, 16, False) == b"\x12\xab"  # noqa: FBT003
+
+    # Nearest resampling preserves palette indexes and resamples alpha cleanly
+    src = _images._Pixels(2, 2, 1, b"\x01\x02\x03\x04", b"\x00\xff\x80\x40")  # noqa: SLF001
+    resized = _images._nearest(src, (4, 4))  # noqa: SLF001
+    assert (resized.width, resized.height, resized.components) == (4, 4, 1)
+    assert set(resized.color) <= {1, 2, 3, 4}
+    assert resized.alpha is not None
+    assert len(resized.alpha) == 16
+
+    # Unmatte matches Python round-half-to-even and preserves alpha 0 and 255
+    matte_doc = image_document(pages=1)
+    matte_doc.pages[0].obj["Matte"] = [0]
+    matte_array = matte_doc.pages[0].obj["Matte"]
+    assert isinstance(matte_array, pyropdf.Array)
+    unmatted = _images._unmatte(b"\x01\x03\x63\xc8", b"\x06\x0a\x00\xff", matte_array, 1)  # noqa: SLF001
+    assert unmatted == bytes([42, 76, 99, 200])

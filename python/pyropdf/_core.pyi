@@ -456,6 +456,42 @@ def encode_image_samples(
     document: _Document, form: str, data: bytes, size: tuple[int, int], components: int, limit: int, /
 ) -> bytes | None: ...
 def encode_ccitt_g4(document: _Document, data: bytes, width: int, height: int, limit: int, /) -> bytes | None: ...
+def jpeg_frame(data: bytes, document: _Document | None = None) -> tuple[int, int, int, bool]: ...
+def jpx_size(data: bytes, document: _Document | None = None) -> tuple[int, int]: ...
+def jp2_exif(data: bytes, document: _Document | None = None) -> bytes | None: ...
+def encoded_image_size(data: bytes, document: _Document | None = None) -> tuple[int, int] | None: ...
+def unpack_image_samples(
+    data: bytes,
+    width: int,
+    height: int,
+    components: int,
+    bits: int,
+    keep: bool = False,
+    document: _Document | None = None,
+) -> bytes: ...
+def pack_image_samples(
+    data: bytes,
+    width: int,
+    bits: int,
+    quantize: bool = False,
+    document: _Document | None = None,
+) -> bytes: ...
+def nearest_image_samples(
+    data: bytes,
+    width: int,
+    height: int,
+    components: int,
+    target_width: int,
+    target_height: int,
+    document: _Document | None = None,
+) -> bytes: ...
+def unmatte_image_samples(
+    color: bytes,
+    alpha: bytes,
+    matte: list[float],
+    components: int,
+    document: _Document | None = None,
+) -> bytes: ...
 def used_glyphs(document: _Document, fonts: list[tuple[int, int]], /) -> list[list[int]]: ...
 
 class _Font:

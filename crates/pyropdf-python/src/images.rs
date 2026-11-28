@@ -7,8 +7,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use pyropdf_engine::bridge::{Bridged, preflight};
 use pyropdf_engine::extract::{self, DecodedImage, Error};
-use pyropdf_engine::pixmap::images as engine_images;
-use pyropdf_store::budget::{Budget, LimitCode};
+use pyropdf_engine::pixmap::{
+    headers as engine_headers, images as engine_images, samples as engine_samples,
+};
+use pyropdf_store::budget::{Budget, LimitCode, SharedBudget};
 use pyropdf_store::memo::Reads;
 use pyropdf_store::pages::{MAX_CHAIN, PageIndex};
 use pyropdf_store::value::{Name, Reference, Stream, Value};
@@ -362,5 +364,183 @@ pub fn encode_jpeg_samples<'py>(
         let bytes = PyBytes::new(py, &out);
         budget.release(LimitCode::MemorySize, len);
         Ok(bytes)
+    })?
+}
+
+fn resolve_budget(document: Option<&_Document>) -> PyResult<SharedBudget> {
+    match document {
+        Some(document) => {
+            document.document()?;
+            Ok(document.budget())
+        }
+        None => Ok(Budget::default().share()),
+    }
+}
+
+/// Inspects a JPEG frame header, returning `(width, height, components, adobe_app14)`.
+#[pyfunction]
+#[pyo3(signature = (data, document = None))]
+pub fn jpeg_frame(
+    py: Python<'_>,
+    data: &[u8],
+    document: Option<&_Document>,
+) -> PyResult<(u32, u32, u8, bool)> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        py.detach(|| engine_headers::jpeg_frame(data, &budget))
+            .map_err(decode_error)
+    })?
+}
+
+/// Inspects a JPEG 2000 file or codestream header, returning `(width, height)`.
+#[pyfunction]
+#[pyo3(signature = (data, document = None))]
+pub fn jpx_size(py: Python<'_>, data: &[u8], document: Option<&_Document>) -> PyResult<(u32, u32)> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        py.detach(|| engine_headers::jpx_size(data, &budget))
+            .map_err(decode_error)
+    })?
+}
+
+/// Returns the Exif TIFF payload from a JP2 `uuid` box, or `None` if absent.
+#[pyfunction]
+#[pyo3(signature = (data, document = None))]
+pub fn jp2_exif<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    document: Option<&_Document>,
+) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        let exif = py
+            .detach(|| engine_headers::jp2_exif(data, &budget))
+            .map_err(decode_error)?;
+        Ok(exif.map(|slice| PyBytes::new(py, slice)))
+    })?
+}
+
+/// Returns `(width, height)` from JPEG, JPEG 2000, or PNG headers without
+/// decoding pixels, or `None` for any other image format.
+#[pyfunction]
+#[pyo3(signature = (data, document = None))]
+pub fn encoded_image_size(
+    py: Python<'_>,
+    data: &[u8],
+    document: Option<&_Document>,
+) -> PyResult<Option<(u32, u32)>> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        py.detach(|| engine_headers::encoded_image_size(data, &budget))
+            .map_err(decode_error)
+    })?
+}
+
+/// Unpacks stored samples of 1, 2, 4, 8, or 16 bits into one byte per sample.
+#[pyfunction]
+#[pyo3(signature = (data, width, height, components, bits, keep = false, document = None))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sample buffer, shape, bit depth, keep flag, and optional document budget"
+)]
+pub fn unpack_image_samples<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    components: u8,
+    bits: u8,
+    keep: bool,
+    document: Option<&_Document>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        let out = py
+            .detach(|| {
+                engine_samples::unpack_samples(data, width, height, components, bits, keep, &budget)
+            })
+            .map_err(decode_error)?;
+        budget.poll().map_err(|e| limit_error(&e))?;
+        Ok(PyBytes::new(py, &out))
+    })?
+}
+
+/// Packs one-byte samples into rows of `width` samples at `bits` (1, 2, 4, or 8).
+#[pyfunction]
+#[pyo3(signature = (data, width, bits, quantize = false, document = None))]
+pub fn pack_image_samples<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    width: usize,
+    bits: u8,
+    quantize: bool,
+    document: Option<&_Document>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        let out = py
+            .detach(|| engine_samples::pack_samples(data, width, bits, quantize, &budget))
+            .map_err(decode_error)?;
+        budget.poll().map_err(|e| limit_error(&e))?;
+        Ok(PyBytes::new(py, &out))
+    })?
+}
+
+/// Resamples interleaved 8-bit samples to `(target_width, target_height)` via
+/// nearest-neighbor selection.
+#[pyfunction]
+#[pyo3(signature = (data, width, height, components, target_width, target_height, document = None))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sample buffer, source shape, target shape, and optional document budget"
+)]
+pub fn nearest_image_samples<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    components: u8,
+    target_width: u32,
+    target_height: u32,
+    document: Option<&_Document>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        let out = py
+            .detach(|| {
+                engine_samples::nearest_resample(
+                    data,
+                    width,
+                    height,
+                    components,
+                    target_width,
+                    target_height,
+                    &budget,
+                )
+            })
+            .map_err(decode_error)?;
+        budget.poll().map_err(|e| limit_error(&e))?;
+        Ok(PyBytes::new(py, &out))
+    })?
+}
+
+/// Converts soft-mask `/Matte` premultiplied samples back to straight samples.
+#[pyfunction]
+#[pyo3(signature = (color, alpha, matte, components, document = None))]
+pub fn unmatte_image_samples<'py>(
+    py: Python<'py>,
+    color: &[u8],
+    alpha: &[u8],
+    matte: Vec<f64>,
+    components: u8,
+    document: Option<&_Document>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        let out = py
+            .detach(|| engine_samples::unmatte_samples(color, alpha, &matte, components, &budget))
+            .map_err(decode_error)?;
+        budget.poll().map_err(|e| limit_error(&e))?;
+        Ok(PyBytes::new(py, &out))
     })?
 }
