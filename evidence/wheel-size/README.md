@@ -1,9 +1,13 @@
 # Native wheel sizes (#858)
 
-The core abi3 limit in [#258](https://github.com/yhay81/pyropdf/issues/258) is
-9,437,184 bytes. Measure the `.whl` itself, including its ZIP headers and
-central directory. The workflow artifact that transports the wheel is another
-ZIP with a different size. One MiB is 1,048,576 bytes.
+The core abi3 limit in [#258](https://github.com/yhay81/pyropdf/issues/258) was
+originally 9,437,184 bytes; [#1287](https://github.com/yhay81/pyropdf/issues/1287)
+removed the absolute cap on native `abi3` wheels while keeping per-PR growth
+justification (`> 262,144` bytes / 0.25 MiB), compressed size reporting,
+lossless DEFLATE repacking, and license/notice verification. Measure the `.whl`
+itself, including its ZIP headers and central directory. The workflow artifact
+that transports the wheel is another ZIP with a different size. One MiB is
+1,048,576 bytes.
 
 ## Measured release artifacts
 
@@ -39,14 +43,14 @@ abi3 repacking script when present, so packaging changes count toward PR growth.
 `--release --locked --out dist` command. The comparison matches Python, ABI and
 platform tags and uploads a `size.json` for each target. Growth over 262,144 bytes needs an
 explanation in the PR body on a line beginning `Wheel growth justification:`.
-Changing that justification or the target branch reruns the comparison. The absolute limit applies to every abi3 wheel.
+Changing that justification or the target branch reruns the comparison. (Prior to `#1287`, an absolute 9 MiB cap also applied to every native abi3 wheel.)
 `tests/test_release.py` exercises 262,145 bytes of growth, rejects a missing
 reason and records the explanation for its synthetic font-notice fixture.
 
 Before upload and publication, the release workflow checks the archive and
 license metadata of each native wheel and runs the installed-artifact smoke
-on its target. It reports cp314t and cp315t independently. The size limit and
-PR growth allowance apply only to abi3.
+on its target. It reports cp314t and cp315t independently. The PR growth
+allowance applies only to abi3.
 
 To repeat one comparison locally, put the base and head wheels for one platform
 in separate directories, then run from the head checkout:
@@ -273,3 +277,12 @@ rendering comparisons stayed flat to slightly faster (−1.4% to +0.5%: 373.4 vs
 368.5 ms and 647.9 vs 638.5 ms on `bill-hr815`; 76.4 vs 76.7 ms and 116.2 vs
 115.8 ms on `usrguide`), and `bill-hr815` text, words, and search stayed within
 +0.9% to +1.8% (68.0 vs 69.2 ms, 99.1 vs 100.6 ms, 70.0 vs 70.7 ms).
+
+## Removal of the native absolute cap (#1287)
+
+By owner decision on 2026-11-28, the 9,437,184-byte (9 MiB) absolute cap on
+native `abi3` wheels was removed from `tools/wheel_size.py`. The `Wheel size`
+PR workflow and `release.yml` continue to measure and report compressed wheel
+sizes across all five native targets, repack `abi3` wheels losslessly with
+Zopfli, enforce the 262,144-byte (0.25 MiB) PR growth justification rule, and
+verify license and notice metadata.

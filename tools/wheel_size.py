@@ -1,4 +1,4 @@
-"""Measure the compressed distributable and enforce #258 on native release wheels."""
+"""Measure the compressed distributable and enforce #258 checks on native release wheels."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from pathlib import Path
 from zipfile import ZipFile
 
 MIB = 1024 * 1024
-MAX_BYTES = 9 * MIB
 MAX_GROWTH = MIB // 4
 LICENSE_FILES = ("LICENSE", "NOTICE", "tools/arlington/model/LICENSE")
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,7 +71,7 @@ def only_wheel(directory: Path) -> Path:
 
 
 def check_size(head: Wheel, abi: str, base: Wheel | None, justification: str) -> None:
-    """Apply the absolute cap and PR growth allowance only to core abi3 artifacts."""
+    """Apply the PR growth allowance only to core abi3 artifacts."""
     if head.tag.split("-")[1] != abi:
         msg = f"expected {abi}, found {head.tag}"
         raise ValueError(msg)
@@ -81,9 +80,6 @@ def check_size(head: Wheel, abi: str, base: Wheel | None, justification: str) ->
         raise ValueError(msg)
     if abi != "abi3":
         return
-    if head.size_bytes > MAX_BYTES:
-        msg = f"{head.filename} exceeds the {MAX_BYTES}-byte (9 MiB) abi3 budget"
-        raise ValueError(msg)
     if base and head.size_bytes - base.size_bytes > MAX_GROWTH and not justification:
         msg = (
             'growth exceeds 0.25 MiB. Explain why in a PR description line starting with "Wheel growth justification:"'
