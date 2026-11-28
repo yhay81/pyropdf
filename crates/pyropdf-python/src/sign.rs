@@ -558,3 +558,28 @@ pub fn document_file<'py>(
         )))
     })?
 }
+
+/// Classifies modifications in revisions after `revision` of `document`'s
+/// opened file using pyHanko's default modification levels.
+#[pyfunction]
+pub fn signature_modifications(
+    py: Python<'_>,
+    document: &_Document,
+    revision: usize,
+) -> PyResult<&'static str> {
+    crate::errors::boundary(|| {
+        let version = document.reading()?;
+        let budget = document.budget();
+        py.detach(|| {
+            pyropdf_engine::changes::classify_signature_modifications(
+                &version.opened(),
+                revision,
+                &budget,
+            )
+            .map_err(|error| match error {
+                pyropdf_engine::changes::Error::Store(e) => store_error(&e),
+                pyropdf_engine::changes::Error::Pdf(message) => PdfError::new_err(message),
+            })
+        })
+    })?
+}

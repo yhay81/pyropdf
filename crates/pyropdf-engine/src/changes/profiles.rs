@@ -3,6 +3,7 @@
 
 mod widgets;
 
+use super::icc::{IccColorSpace, OutputIntentSpace, archival_output_intent};
 use super::resources::{Device, FontUse, Use, missing_appearance_font};
 use super::*;
 use crate::content::PageContent;
@@ -360,30 +361,18 @@ impl<'a> PathReads<'a> {
 
 type Rule = fn(&mut PathReads<'_>) -> Result<bool>;
 
-/// Return the data colour space signature from the destination ICC header.
-fn intent_space(reads: &mut PathReads<'_>, owner: Option<&Dict>) -> Result<Option<[u8; 4]>> {
-    let intents = reads.resolve(owner.and_then(|dict| dict.get("OutputIntents")))?;
-    let Some(Value::Array(items)) = intents.as_deref() else {
-        return Ok(None);
-    };
-    for item in items.iter() {
-        let item = reads.resolve(Some(item))?;
-        if let Some(dict) = item.as_deref().and_then(value_dict)
-            && named(dict, "S", b"GTS_PDFA1")
-            && let Some(Value::Stream(profile)) =
-                reads.resolve(dict.get("DestOutputProfile"))?.as_deref()
-        {
-            let data = match profile.decoded(reads.budget) {
-                Ok(data) => data,
-                Err(e) if e.limit().is_none() => continue,
-                Err(e) => return Err(e.into()),
-            };
-            if let Some(space) = data.get(16..20).and_then(|s| s.try_into().ok()) {
-                return Ok(Some(space));
-            }
-        }
+/// Return the data colour space model from the destination ICC header.
+fn intent_space(reads: &mut PathReads<'_>, owner: Option<&Dict>) -> Result<Option<IccColorSpace>> {
+    match archival_output_intent(
+        reads.version,
+        owner,
+        Some(&mut reads.owners),
+        reads.budget,
+        false,
+    )? {
+        Some(OutputIntentSpace::Known(space)) => Ok(Some(space)),
+        Some(OutputIntentSpace::Unknown) | None => Ok(None),
     }
-    Ok(None)
 }
 
 fn structure(reads: &mut PathReads<'_>) -> Result<bool> {
@@ -843,8 +832,8 @@ fn page_space(
     path: &mut PathReads<'_>,
     page: &Page,
     part: u32,
-    document_space: Option<[u8; 4]>,
-) -> Result<Option<[u8; 4]>> {
+    document_space: Option<IccColorSpace>,
+) -> Result<Option<IccColorSpace>> {
     if let Some(r) = page.object() {
         path.owners.try_push(r.number())?;
     }

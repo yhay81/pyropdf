@@ -128,3 +128,21 @@ def test_part_only_claim_and_original_conformance_share_one_packet(monkeypatch: 
     monkeypatch.setattr(pyropdf.Stream, "read", counted)
     assert doc.profiles.pdfa == "PDF/A-4"
     assert reads == [3]
+
+
+def test_xmp_with_doctype_is_refused_and_bom_and_entities_are_decoded() -> None:
+    doctype = with_xmp('<!DOCTYPE rdf:RDF [<!ENTITY e "1">]><rdf:Description pdfaid:part="1"/>')
+    assert doctype.profiles == Profiles(pdfa=None, pdfua=None, pdfx=None, pdfvt=None, output_intents=())
+    assert doctype.pdfa_claim is None
+
+    bom_and_entities = with_xmp(
+        "\ufeff<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<rdf:Description xmlns:a='http://www.aiim.org/pdfa/ns/id/' "
+        "xmlns:xid='http://www.npes.org/pdfx/ns/id/'>"
+        "<a:part>&#50;</a:part><a:conformance>b</a:conformance>"
+        "<xid:GTS_PDFXVersion>PDF/X-4</xid:GTS_PDFXVersion>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+    assert bom_and_entities.pdfa_claim == (2, "b")
+    assert bom_and_entities.profiles.pdfa == "PDF/A-2B"
+    assert bom_and_entities.profiles.pdfx == "PDF/X-4"

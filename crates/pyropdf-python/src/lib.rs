@@ -69,7 +69,7 @@ mod _core {
     #[pymodule_export]
     use super::changes::changes;
     #[pymodule_export]
-    use super::check::structural_check;
+    use super::check::{archival_colour, icc_problem, structural_check, xmp_profiles};
     #[pymodule_export]
     use super::content::{decode_inline_image, page_operations, parse_operations};
     #[pymodule_export]
@@ -156,7 +156,7 @@ mod _core {
     #[pymodule_export]
     use super::sign::{
         _Signer, begin_signing, certificate_read, document_file, rfc3161_tst_info, sign_document,
-        signature_read, timestamp_document, verify_ecdsa,
+        signature_modifications, signature_read, timestamp_document, verify_ecdsa,
     };
     #[pymodule_export]
     use super::text::{

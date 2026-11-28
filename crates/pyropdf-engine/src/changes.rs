@@ -7,12 +7,19 @@
 //! accessibility claims. Compare edited values and their profile dependencies
 //! between these versions, including a claim removed with its metadata.
 
+mod icc;
 mod permissions;
 mod profiles;
 mod programs;
 mod resources;
+mod sig_diff;
+mod xmp;
 
+pub use icc::validate_print_profile;
 pub use permissions::SignaturePermission;
+pub use resources::archival_colour;
+pub use sig_diff::classify_signature_modifications;
+pub use xmp::{XmpIdentification, parse_xmp};
 
 use std::collections::HashSet;
 use std::fmt;
@@ -520,7 +527,8 @@ pub(crate) fn pdfa_part(
         Err(error) if error.limit().is_some() => return Err(error),
         Err(_) => return Ok(None),
     };
-    Ok(property(&xmp, b"pdfaid:part").and_then(number))
+    let parsed = xmp::parse_xmp(&xmp, budget).map_err(to_store)?;
+    Ok(parsed.pdfa_part.as_deref().and_then(|s| s.parse().ok()))
 }
 
 const VERSION_A1: &str = "the edits use features newer than PDF 1.4, which PDF/A-1 forbids";
@@ -563,11 +571,12 @@ fn version_claims(version: &Version, budget: &Budget) -> Result<Identification> 
     match metadata_val.as_deref() {
         Some(Value::Stream(stream)) => {
             let xmp = stream.decoded(budget)?;
+            let parsed = xmp::parse_xmp(&xmp, budget)?;
             Ok(Identification {
-                claims: read_claims(&xmp),
+                claims: claims_from_xmp(&parsed),
                 revision: [
-                    property(&xmp, b"pdfaid:rev").and_then(number),
-                    property(&xmp, b"pdfuaid:rev").and_then(number),
+                    parsed.pdfa_rev.as_deref().and_then(|s| s.parse().ok()),
+                    parsed.pdfua_rev.as_deref().and_then(|s| s.parse().ok()),
                 ],
                 stream: reference_number(Some(metadata)),
             })
@@ -858,76 +867,25 @@ fn alt_needs_language(
 
 /// Returns the PDF/A-1, PDF/A-2, PDF/A-3, PDF/A-4, and PDF/UA claims of XMP
 /// metadata.
-fn read_claims(xmp: &[u8]) -> [Option<Claim>; 2] {
-    let pdfa = property(xmp, b"pdfaid:part")
-        .and_then(number)
+fn claims_from_xmp(id: &XmpIdentification) -> [Option<Claim>; 2] {
+    let pdfa = id
+        .pdfa_part
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
         .and_then(|part| {
-            let level = property(xmp, b"pdfaid:conformance")
-                .and_then(|level| level.first().copied())
+            let level = id
+                .pdfa_conformance
+                .as_deref()
+                .and_then(|level| level.as_bytes().first().copied())
                 .map_or(0, |level| level.to_ascii_uppercase());
             matches!(part, 1..=4).then_some(Claim::A(part, level))
         });
-    let pdfua = property(xmp, b"pdfuaid:part")
-        .and_then(number)
+    let pdfua = id
+        .pdfua_part
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
         .map(Claim::Ua);
     [pdfa, pdfua]
-}
-
-/// Returns the value of an XMP property, written as an attribute
-/// `name="value"` or as an element `<name>value</name>`, trimmed.
-fn property<'a>(xmp: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    let mut at = 0;
-    while let Some(found) = find(&xmp[at..], name) {
-        let start = at + found;
-        at = start + name.len();
-        // The name must not continue a longer name, such as `notpdfaid:part`.
-        if start > 0 && (xmp[start - 1].is_ascii_alphanumeric() || xmp[start - 1] == b':') {
-            continue;
-        }
-        let rest = trim_start(&xmp[at..]);
-        if let Some(rest) = rest.strip_prefix(b"=") {
-            let rest = trim_start(rest);
-            let Some((&quote, rest)) = rest.split_first() else {
-                continue;
-            };
-            if quote != b'"' && quote != b'\'' {
-                continue;
-            }
-            if let Some(end) = rest.iter().position(|&byte| byte == quote) {
-                return Some(trim(&rest[..end]));
-            }
-        } else if start > 0
-            && xmp[start - 1] == b'<'
-            && let Some(rest) = rest.strip_prefix(b">")
-            && let Some(end) = rest.iter().position(|&byte| byte == b'<')
-        {
-            return Some(trim(&rest[..end]));
-        }
-    }
-    None
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn trim_start(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    &bytes[start..]
-}
-
-fn trim(bytes: &[u8]) -> &[u8] {
-    let bytes = trim_start(bytes);
-    let end = bytes
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map_or(0, |end| end + 1);
-    &bytes[..end]
 }
 
 fn number(bytes: &[u8]) -> Option<u32> {
@@ -1065,7 +1023,7 @@ fn is_embedded_file_outside(value: &Value, parts: &[u32], budget: &Budget) -> Re
         Err(_) => return Ok(true),
     };
     let claimed = data.starts_with(b"%PDF-")
-        && property(&data, b"pdfaid:part")
+        && xmp::property(&data, b"pdfaid:part")
             .and_then(number)
             .is_some_and(|part| parts.contains(&part));
     Ok(!claimed)
@@ -1717,8 +1675,8 @@ mod tests {
             use_element in any::<bool>(),
             single_quote in any::<bool>(),
         ) {
-            // Arbitrary bytes never panic `read_claims`.
-            let _ = read_claims(&noise);
+            // Arbitrary bytes never panic `parse_xmp`.
+            let _ = parse_xmp(&noise, &Budget::default());
 
             // Prefixed imposter followed by real property extracts the real value.
             let snippet = if use_element {
@@ -1729,7 +1687,7 @@ mod tests {
                 format!("notpdfaid:part=\"9\" pdfaid:part = \" {part} \"")
             };
             prop_assert_eq!(
-                property(snippet.as_bytes(), b"pdfaid:part").and_then(number),
+                xmp::property(snippet.as_bytes(), b"pdfaid:part").and_then(number),
                 Some(part)
             );
         }
