@@ -117,14 +117,16 @@ fn visit_dictionaries(
     transaction: &mut Transaction,
     index: &PageIndex,
     budget: &Budget,
-    mut edit: impl FnMut(&mut Transaction, &Version, &mut Dict) -> Result<bool>,
+    mut edit: impl FnMut(&mut Transaction, &Version, Option<u32>, &mut Dict) -> Result<bool>,
 ) -> Result<()> {
-    let version = transaction.snapshot();
-    let numbers = all_object_numbers(&version, budget)?;
+    let initial = transaction.snapshot();
+    let numbers = all_object_numbers(&initial, budget)?;
+    drop(initial);
     for (idx, &number) in numbers.iter().enumerate() {
         if idx.is_multiple_of(256) {
             budget.poll()?;
         }
+        let version = transaction.snapshot();
         let Some(object) = version.get(number, budget)? else {
             continue;
         };
@@ -133,7 +135,7 @@ fn visit_dictionaries(
                 let Value::Dict(mut dict) = copy_for_edit(object.value(), budget)? else {
                     continue;
                 };
-                if edit(transaction, &version, &mut dict)? {
+                if edit(transaction, &version, Some(number), &mut dict)? {
                     transaction.write(number, &Value::Dict(dict), budget)?;
                 }
             }
@@ -141,7 +143,7 @@ fn visit_dictionaries(
                 let Value::Stream(mut stream) = copy_for_edit(object.value(), budget)? else {
                     continue;
                 };
-                if edit(transaction, &version, stream.dict_mut())? {
+                if edit(transaction, &version, Some(number), stream.dict_mut())? {
                     transaction.write(number, &Value::Stream(stream), budget)?;
                 }
             }
@@ -150,13 +152,14 @@ fn visit_dictionaries(
     }
 
     // Visit direct annotation dictionaries inside each page's `/Annots` array.
-    let version = transaction.snapshot();
     for page in index.pages() {
         budget.poll()?;
         let Some(page_ref) = page.object() else {
             continue;
         };
-        let Some((_, page_val)) = resolve_ref(&version, Some(&Value::Reference(page_ref)), budget)?
+        let page_version = transaction.snapshot();
+        let Some((_, page_val)) =
+            resolve_ref(&page_version, Some(&Value::Reference(page_ref)), budget)?
         else {
             continue;
         };
@@ -169,7 +172,7 @@ fn visit_dictionaries(
         match annots_raw {
             Value::Reference(annots_ref) => {
                 let Some((resolved_ref, annots_val)) =
-                    resolve_ref(&version, Some(&Value::Reference(*annots_ref)), budget)?
+                    resolve_ref(&page_version, Some(&Value::Reference(*annots_ref)), budget)?
                 else {
                     continue;
                 };
@@ -182,7 +185,8 @@ fn visit_dictionaries(
                 let mut changed = false;
                 for item in annots.iter_mut() {
                     if let Value::Dict(dict) = item {
-                        changed |= edit(transaction, &version, dict)?;
+                        let item_version = transaction.snapshot();
+                        changed |= edit(transaction, &item_version, None, dict)?;
                     }
                 }
                 if changed && let Some(target_ref) = resolved_ref {
@@ -199,7 +203,8 @@ fn visit_dictionaries(
                 let mut changed = false;
                 for item in annots.iter_mut() {
                     if let Value::Dict(dict) = item {
-                        changed |= edit(transaction, &version, dict)?;
+                        let item_version = transaction.snapshot();
+                        changed |= edit(transaction, &item_version, None, dict)?;
                     }
                 }
                 if changed {
@@ -346,80 +351,99 @@ fn remove_actions(
     budget: &Budget,
 ) -> Result<usize> {
     let mut removed = 0_usize;
-    visit_dictionaries(transaction, index, budget, |tx, version, dict| {
-        let mut changed = false;
-        let skip_a = non_action_a(version, dict, budget)?;
-        let keys: &[&str] = if skip_a {
-            &["OpenAction"]
-        } else {
-            &["A", "OpenAction"]
-        };
-        for &key in keys {
-            if let Some(val) = dict.get(key)
-                && is_doomed_action(version, val, javascript_only, budget)?
-            {
-                dict.remove(key);
-                removed += 1;
-                changed = true;
-            }
-        }
-
-        if let Some(aa_raw) = dict.get("AA").cloned()
-            && let Some((maybe_ref, aa_val)) = resolve_ref(version, Some(&aa_raw), budget)?
-            && matches!(&*aa_val, Value::Dict(_) | Value::Stream(_))
-        {
-            let mut doomed_keys: BudgetVec<'_, Name> = BudgetVec::new(budget);
-            if let Some(aa_dict) = dict_or_stream_dict(&aa_val) {
-                for (trigger_key, trigger_val) in aa_dict.iter() {
-                    if is_doomed_action(version, trigger_val, javascript_only, budget)? {
-                        doomed_keys.try_push(trigger_key.clone())?;
-                    }
+    visit_dictionaries(
+        transaction,
+        index,
+        budget,
+        |tx, version, self_number, dict| {
+            let mut changed = false;
+            let skip_a = non_action_a(version, dict, budget)?;
+            let keys: &[&str] = if skip_a {
+                &["OpenAction"]
+            } else {
+                &["A", "OpenAction"]
+            };
+            for &key in keys {
+                if let Some(val) = dict.get(key)
+                    && is_doomed_action(version, val, javascript_only, budget)?
+                {
+                    dict.remove(key);
+                    removed += 1;
+                    changed = true;
                 }
             }
-            if !doomed_keys.is_empty() {
-                removed += doomed_keys.len();
-                match maybe_ref {
-                    Some(aa_ref) => {
-                        let is_empty = match copy_for_edit(&aa_val, budget)? {
-                            Value::Dict(mut triggers) => {
-                                for key in doomed_keys.iter() {
-                                    triggers.remove(key.as_bytes());
-                                }
-                                let empty = triggers.is_empty();
-                                tx.write(aa_ref.number(), &Value::Dict(triggers), budget)?;
-                                empty
-                            }
-                            Value::Stream(mut stream) => {
-                                for key in doomed_keys.iter() {
-                                    stream.dict_mut().remove(key.as_bytes());
-                                }
-                                let empty = stream.dict().is_empty();
-                                tx.write(aa_ref.number(), &Value::Stream(stream), budget)?;
-                                empty
-                            }
-                            _ => false,
-                        };
-                        if is_empty {
-                            dict.remove("AA");
-                            changed = true;
+
+            if let Some(aa_raw) = dict.get("AA").cloned()
+                && let Some((maybe_ref, aa_val)) = resolve_ref(version, Some(&aa_raw), budget)?
+                && matches!(&*aa_val, Value::Dict(_) | Value::Stream(_))
+            {
+                let mut doomed_keys: BudgetVec<'_, Name> = BudgetVec::new(budget);
+                let mut aa_is_empty = false;
+                if let Some(aa_dict) = dict_or_stream_dict(&aa_val) {
+                    aa_is_empty = aa_dict.is_empty();
+                    for (trigger_key, trigger_val) in aa_dict.iter() {
+                        if is_doomed_action(version, trigger_val, javascript_only, budget)? {
+                            doomed_keys.try_push(trigger_key.clone())?;
                         }
                     }
-                    None => {
-                        if let Some(Value::Dict(triggers)) = dict.get_mut("AA") {
+                }
+                if !doomed_keys.is_empty() {
+                    removed += doomed_keys.len();
+                    match maybe_ref {
+                        Some(aa_ref) if Some(aa_ref.number()) == self_number => {
                             for key in doomed_keys.iter() {
-                                triggers.remove(key.as_bytes());
+                                dict.remove(key.as_bytes());
                             }
-                            if triggers.is_empty() {
+                            if dict.is_empty() {
                                 dict.remove("AA");
                             }
                             changed = true;
                         }
+                        Some(aa_ref) => {
+                            let is_empty = match copy_for_edit(&aa_val, budget)? {
+                                Value::Dict(mut triggers) => {
+                                    for key in doomed_keys.iter() {
+                                        triggers.remove(key.as_bytes());
+                                    }
+                                    let empty = triggers.is_empty();
+                                    tx.write(aa_ref.number(), &Value::Dict(triggers), budget)?;
+                                    empty
+                                }
+                                Value::Stream(mut stream) => {
+                                    for key in doomed_keys.iter() {
+                                        stream.dict_mut().remove(key.as_bytes());
+                                    }
+                                    let empty = stream.dict().is_empty();
+                                    tx.write(aa_ref.number(), &Value::Stream(stream), budget)?;
+                                    empty
+                                }
+                                _ => false,
+                            };
+                            if is_empty {
+                                dict.remove("AA");
+                                changed = true;
+                            }
+                        }
+                        None => {
+                            if let Some(Value::Dict(triggers)) = dict.get_mut("AA") {
+                                for key in doomed_keys.iter() {
+                                    triggers.remove(key.as_bytes());
+                                }
+                                if triggers.is_empty() {
+                                    dict.remove("AA");
+                                }
+                                changed = true;
+                            }
+                        }
                     }
+                } else if aa_is_empty && matches!(&*aa_val, Value::Dict(_)) {
+                    dict.remove("AA");
+                    changed = true;
                 }
             }
-        }
-        Ok(changed)
-    })?;
+            Ok(changed)
+        },
+    )?;
 
     // Remove `/Catalog/Names/JavaScript`.
     let version = transaction.snapshot();
@@ -484,7 +508,12 @@ fn remove_attachments(
             && let Value::Dict(mut names) = copy_for_edit(&names_val, budget)?
             && names.remove("EmbeddedFiles").is_some()
         {
-            transaction.write(names_ref.number(), &Value::Dict(names), budget)?;
+            if names_ref.number() == catalog_ref.number() {
+                catalog.remove("EmbeddedFiles");
+                catalog_changed = true;
+            } else {
+                transaction.write(names_ref.number(), &Value::Dict(names), budget)?;
+            }
             removed += 1;
         }
         if catalog.remove("Collection").is_some() {
@@ -496,13 +525,18 @@ fn remove_attachments(
         }
     }
 
-    visit_dictionaries(transaction, index, budget, |_tx, _version, dict| {
-        if dict.remove("AF").is_some() {
-            removed += 1;
-            return Ok(true);
-        }
-        Ok(false)
-    })?;
+    visit_dictionaries(
+        transaction,
+        index,
+        budget,
+        |_tx, _version, _self_number, dict| {
+            if dict.remove("AF").is_some() {
+                removed += 1;
+                return Ok(true);
+            }
+            Ok(false)
+        },
+    )?;
 
     Ok(removed + remove_annotations(transaction, index, &[b"FileAttachment"], budget)?)
 }
@@ -518,16 +552,21 @@ fn remove_metadata(
         transaction.set_trailer(trailer, budget)?;
         removed += 1;
     }
-    visit_dictionaries(transaction, index, budget, |_tx, _version, dict| {
-        let mut changed = false;
-        for key in ["Metadata", "PieceInfo"] {
-            if dict.remove(key).is_some() {
-                removed += 1;
-                changed = true;
+    visit_dictionaries(
+        transaction,
+        index,
+        budget,
+        |_tx, _version, _self_number, dict| {
+            let mut changed = false;
+            for key in ["Metadata", "PieceInfo"] {
+                if dict.remove(key).is_some() {
+                    removed += 1;
+                    changed = true;
+                }
             }
-        }
-        Ok(changed)
-    })?;
+            Ok(changed)
+        },
+    )?;
     Ok(removed)
 }
 
@@ -538,9 +577,9 @@ fn remove_annotations(
     budget: &Budget,
 ) -> Result<usize> {
     let mut removed = 0_usize;
-    let version = transaction.snapshot();
     for page in index.pages() {
         budget.poll()?;
+        let version = transaction.snapshot();
         let Some(page_ref) = page.object() else {
             continue;
         };

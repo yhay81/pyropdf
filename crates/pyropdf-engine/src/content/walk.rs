@@ -286,7 +286,21 @@ pub fn collect_page_appearances(
     out: &mut BudgetVec<'_, Reference>,
     budget: &Budget,
 ) -> Result<()> {
-    let Some(annots_resolved) = resolve(version, page.dict().get("Annots"), budget)? else {
+    let live_page;
+    let page_dict = if let Some(page_ref) = page.object() {
+        let Some((_, page_val)) = resolve_ref(version, Some(&Value::Reference(page_ref)), budget)?
+        else {
+            return Ok(());
+        };
+        live_page = page_val;
+        let Some(dict) = dict_or_stream_dict(&live_page) else {
+            return Ok(());
+        };
+        dict
+    } else {
+        page.dict()
+    };
+    let Some(annots_resolved) = resolve(version, page_dict.get("Annots"), budget)? else {
         return Ok(());
     };
     let Value::Array(annots) = annots_resolved.as_value() else {

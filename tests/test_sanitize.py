@@ -431,3 +431,103 @@ def test_sanitize_refusal_rolls_back_prior_edits_on_cyclic_forms_and_oversized_s
         assert caught_mem.value.code == "memory_size"
         assert limited_doc.metadata.get("title") == "InsideOuterTx"
     assert not out_path.exists()
+
+
+def test_indirect_aa_with_higher_xref_is_not_resurrected(tmp_path: Path) -> None:
+    doc = pyropdf.Document()
+    doc.pages.new((200, 100))
+    page = doc.pages[0].obj
+    aa_num = doc.objects.add(
+        {
+            "O": {"S": Name("JavaScript"), "JS": "app.alert('SURVIVED')"},
+            "C": {"S": Name("Named"), "N": Name("NextPage")},
+            "A": {"S": Name("JavaScript"), "JS": "app.alert('DECOY')"},
+        }
+    )
+    assert page.xref is not None
+    assert aa_num > page.xref
+    page["AA"] = doc.objects[aa_num]
+
+    report = doc.sanitize(tmp_path / "out.pdf", **_only("javascript"))
+    assert dict(report.removed) == {"javascript": 2}
+    sanitized = pyropdf.open(tmp_path / "out.pdf")
+    aa = sanitized.pages[0].obj["AA"]
+    assert list(aa) == ["C"]
+    assert aa["C"]["N"] == "NextPage"
+    assert present(sanitized, "javascript") == 0
+
+
+def test_shared_indirect_aa_is_not_double_counted(tmp_path: Path) -> None:
+    doc = pyropdf.Document()
+    doc.pages.new((200, 100))
+    doc.pages.new((200, 100))
+    aa_num = doc.objects.add({"O": {"S": Name("JavaScript"), "JS": "1"}})
+    shared_aa = doc.objects[aa_num]
+    doc.pages[0].obj["AA"] = shared_aa
+    doc.pages[1].obj["AA"] = shared_aa
+    doc.pages[0].obj["Annots"] = [
+        {"Type": Name("Annot"), "Subtype": Name("Link"), "Rect": [0, 0, 10, 10], "AA": shared_aa},
+        {"Type": Name("Annot"), "Subtype": Name("Link"), "Rect": [10, 0, 20, 10], "AA": shared_aa},
+    ]
+
+    report = doc.sanitize(tmp_path / "out.pdf", **_only("javascript"))
+    assert dict(report.removed) == {"javascript": 1}
+    sanitized = pyropdf.open(tmp_path / "out.pdf")
+    assert "AA" not in sanitized.pages[0].obj
+    assert "AA" not in sanitized.pages[1].obj
+    for annot in sanitized.pages[0].obj["Annots"]:
+        assert "AA" not in annot
+
+
+def test_deleted_comment_appearance_is_not_counted_as_hidden_text(tmp_path: Path) -> None:
+    doc = pyropdf.Document()
+    doc.pages.new((200, 100))
+    page = doc.pages[0].obj
+    font = doc.objects[doc.objects.add({"Type": Name("Font"), "Subtype": Name("Type1"), "BaseFont": Name("Helvetica")})]
+    ap = doc.objects.add_stream(
+        b"BT /F1 12 Tf 3 Tr (HiddenInComment) Tj ET",
+        {"Type": Name("XObject"), "Subtype": Name("Form"), "BBox": [0, 0, 20, 20], "Resources": {"Font": {"F1": font}}},
+    )
+    page["Annots"] = [
+        {"Type": Name("Annot"), "Subtype": Name("Text"), "Rect": [0, 0, 20, 20], "AP": {"N": doc.objects[ap]}},
+    ]
+
+    report = doc.sanitize(tmp_path / "out.pdf", **_only("comments") | {"hidden_text": True})
+    assert dict(report.removed) == {"comments": 1, "hidden_text": 0}
+    sanitized = pyropdf.open(tmp_path / "out.pdf")
+    assert "Annots" not in sanitized.pages[0].obj
+
+    # Also verify partial /Annots filtering: deleted Text comment's /AP/N is untouched
+    # while a kept Link annotation's /AP/N still has its hidden text removed.
+    doc2 = pyropdf.Document()
+    doc2.pages.new((200, 100))
+    page2 = doc2.pages[0].obj
+    font2 = doc2.objects[
+        doc2.objects.add({"Type": Name("Font"), "Subtype": Name("Type1"), "BaseFont": Name("Helvetica")})
+    ]
+    ap_comment = doc2.objects.add_stream(
+        b"BT /F1 12 Tf 3 Tr (HiddenInComment) Tj ET",
+        {
+            "Type": Name("XObject"),
+            "Subtype": Name("Form"),
+            "BBox": [0, 0, 20, 20],
+            "Resources": {"Font": {"F1": font2}},
+        },
+    )
+    ap_link = doc2.objects.add_stream(
+        b"BT /F1 12 Tf 3 Tr (HiddenInLink) Tj ET",
+        {
+            "Type": Name("XObject"),
+            "Subtype": Name("Form"),
+            "BBox": [0, 0, 20, 20],
+            "Resources": {"Font": {"F1": font2}},
+        },
+    )
+    page2["Annots"] = [
+        {"Type": Name("Annot"), "Subtype": Name("Text"), "Rect": [0, 0, 20, 20], "AP": {"N": doc2.objects[ap_comment]}},
+        {"Type": Name("Annot"), "Subtype": Name("Link"), "Rect": [20, 0, 40, 20], "AP": {"N": doc2.objects[ap_link]}},
+    ]
+    report2 = doc2.sanitize(tmp_path / "out2.pdf", **_only("comments") | {"hidden_text": True, "unused": False})
+    assert dict(report2.removed) == {"comments": 1, "hidden_text": 1}
+    assert b"HiddenInComment" in doc2.objects[ap_comment].read()
+    assert b"HiddenInLink" not in doc2.objects[ap_link].read()

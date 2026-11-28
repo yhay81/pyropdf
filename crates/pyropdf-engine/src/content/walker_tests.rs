@@ -292,3 +292,140 @@ fn sanitize_enforces_bounds_and_rolls_back_on_refusal() {
         ErrorKind::Limit(r) if r.code() == LimitCode::ContentInputSize
     ));
 }
+
+#[test]
+fn sanitize_indirect_aa_with_higher_xref_is_not_resurrected_or_double_counted() {
+    // Probe 1A: Page 3 -> /AA 4 0 R (3 < 4), where 4 holds /O JS, /C Named, /A JS.
+    let doc = open(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+        b"<< /Type /Page /Parent 2 0 R /AA 4 0 R >>",
+        b"<< /O << /S /JavaScript /JS (app.alert('SURVIVED')) >> /C << /S /Named /N /NextPage >> /A << /S /JavaScript /JS (app.alert('DECOY')) >> >>",
+    ]);
+    let budget = Budget::default();
+    let mut tx = doc.begin();
+    let ver = tx.snapshot();
+    let index = PageIndex::build(&mut Reads::new(&ver, &budget)).unwrap();
+    let counts = sanitize(
+        &mut tx,
+        &index,
+        SanitizeOptions {
+            javascript: true,
+            actions: false,
+            attachments: false,
+            metadata: false,
+            comments: false,
+            hidden_text: false,
+            max_forms: 16,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(counts.javascript, 2);
+    let committed = tx.commit(&budget).unwrap();
+    let aa_obj = committed.get(4, &budget).unwrap().unwrap();
+    let Value::Dict(aa_dict) = aa_obj.value().as_ref() else {
+        panic!("expected AA dict");
+    };
+    assert_eq!(aa_dict.len(), 1);
+    assert!(aa_dict.get("C").is_some());
+    assert!(aa_dict.get("O").is_none());
+    assert!(aa_dict.get("A").is_none());
+
+    // Probe 1B: Two pages and two direct annotations sharing one indirect /AA 5 0 R.
+    let doc_shared = open(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 100 100] >>",
+        b"<< /Type /Page /Parent 2 0 R /AA 5 0 R /Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /AA 5 0 R >> << /Type /Annot /Subtype /Link /Rect [10 0 20 10] /AA 5 0 R >>] >>",
+        b"<< /Type /Page /Parent 2 0 R /AA 5 0 R >>",
+        b"<< /O << /S /JavaScript /JS (1) >> >>",
+    ]);
+    let mut tx_shared = doc_shared.begin();
+    let ver_shared = tx_shared.snapshot();
+    let index_shared = PageIndex::build(&mut Reads::new(&ver_shared, &budget)).unwrap();
+    let counts_shared = sanitize(
+        &mut tx_shared,
+        &index_shared,
+        SanitizeOptions {
+            javascript: true,
+            actions: false,
+            attachments: false,
+            metadata: false,
+            comments: false,
+            hidden_text: false,
+            max_forms: 16,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(counts_shared.javascript, 1);
+    let committed_shared = tx_shared.commit(&budget).unwrap();
+    for page_num in [3_u32, 4_u32] {
+        let page_obj = committed_shared.get(page_num, &budget).unwrap().unwrap();
+        let Value::Dict(page_dict) = page_obj.value().as_ref() else {
+            panic!("expected page dict");
+        };
+        assert!(page_dict.get("AA").is_none());
+        if page_num == 3 {
+            let Some(Value::Array(annots)) = page_dict.get("Annots") else {
+                panic!("expected Annots array");
+            };
+            for annot in annots.iter() {
+                let Value::Dict(annot_dict) = annot else {
+                    panic!("expected direct annot dict");
+                };
+                assert!(annot_dict.get("AA").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn sanitize_skips_hidden_text_inside_deleted_comment_appearances() {
+    // Probe 2: Page 3 has a Text comment whose /AP/N (obj 4) contains `3 Tr` hidden text.
+    let ap_stream = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 20 20] ",
+        b"BT /F1 12 Tf 3 Tr (HiddenInComment) Tj ET",
+    );
+    let doc = open(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+        b"<< /Type /Page /Parent 2 0 R /Annots [<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] /AP << /N 4 0 R >> >>] >>",
+        &ap_stream,
+    ]);
+    let budget = Budget::default();
+    let mut tx = doc.begin();
+    let ver = tx.snapshot();
+    let index = PageIndex::build(&mut Reads::new(&ver, &budget)).unwrap();
+    let counts = sanitize(
+        &mut tx,
+        &index,
+        SanitizeOptions {
+            javascript: false,
+            actions: false,
+            attachments: false,
+            metadata: false,
+            comments: true,
+            hidden_text: true,
+            max_forms: 16,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(counts.comments, 1);
+    assert_eq!(counts.hidden_text, 0);
+    let committed = tx.commit(&budget).unwrap();
+    let page_obj = committed.get(3, &budget).unwrap().unwrap();
+    let Value::Dict(page_dict) = page_obj.value().as_ref() else {
+        panic!("expected page dict");
+    };
+    assert!(page_dict.get("Annots").is_none());
+    let ap_obj = committed.get(4, &budget).unwrap().unwrap();
+    let Value::Stream(ap) = ap_obj.value().as_ref() else {
+        panic!("expected AP stream");
+    };
+    assert_eq!(
+        ap.decoded_in(&committed, &budget).unwrap().as_slice(),
+        b"BT /F1 12 Tf 3 Tr (HiddenInComment) Tj ET"
+    );
+}
