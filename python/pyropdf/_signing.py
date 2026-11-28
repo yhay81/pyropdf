@@ -20,7 +20,7 @@ from pyropdf._core import _Signer
 from pyropdf._errors import LimitError, PdfError
 from pyropdf._form import FieldType
 from pyropdf._metadata import _require_version, pdf_date
-from pyropdf._objects import Array, Dictionary, Name, Stream, _catalog
+from pyropdf._objects import Array, Dictionary, Name, _catalog
 from pyropdf._signature_build import build_entries
 from pyropdf._signature_seeds import field_settings
 from pyropdf._signature_structures import (
@@ -572,19 +572,8 @@ def timestamp(
     return stamped
 
 
-#: The levels of modification after a signed revision, least first, as pyHanko's default diff policy reports
-#: them: it has no rule that explains an annotation, so an added or changed one other than a widget is "other".
-_LEVELS = ("none", "form filling", "other")
-#: The keys of a field or widget that filling a form changes.
-_FILLING_KEYS = frozenset({"V", "AS", "AP", "MK", "Kids", "Fields", "NeedAppearances", "SigFlags", "DR", "DA"})
-#: The keys of the catalog that a signature or its validation data adds.
-_SIGNING_KEYS = frozenset({"DSS", "Extensions", "Legal", "Perms", "Version"})
 #: The most certificates in one chain.
 _MAX_CHAIN = 16
-#: The most levels of nested containers that comparing two revisions of an object reads.
-_MAX_SHAPE_DEPTH = 32
-#: The most objects that one annotation's appearance reaches, which the classification walks.
-_MAX_APPEARANCE_OBJECTS = 64
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -807,8 +796,6 @@ def _verify(signature: Signature, anchors: list[bytes] | None) -> SignatureVerif
                 contents,
                 covers=covers,
                 revisions=revisions,
-                data=data,
-                end_offset=c + length,
                 anchors=anchors,
                 problems=problems,
             )
@@ -846,7 +833,7 @@ def _verify(signature: Signature, anchors: list[bytes] | None) -> SignatureVerif
     later = {number for _, numbers in revisions[(signature.revision or 0) + 1 :] for number in numbers}
     assert document is not None  # noqa: S101 - found came from document.
     modifications = (
-        _classify(document, signature.revision, data[: c + length], data, later)
+        _core.signature_modifications(document._core(), signature.revision)  # noqa: SLF001
         if signature.revision is not None and later
         else "none"
     )
@@ -880,8 +867,6 @@ def _verify_doc_timestamp(  # noqa: PLR0913 - all pieces of one timestamp verifi
     *,
     covers: bool,
     revisions: list[tuple[int | None, list[int]]],
-    data: bytes,
-    end_offset: int,
     anchors: list[bytes] | None,
     problems: list[str],
 ) -> SignatureVerification:
@@ -919,7 +904,7 @@ def _verify_doc_timestamp(  # noqa: PLR0913 - all pieces of one timestamp verifi
         )
     later = {number for _, numbers in revisions[(signature.revision or 0) + 1 :] for number in numbers}
     modifications = (
-        _classify(document, signature.revision, data[:end_offset], data, later)
+        _core.signature_modifications(document._core(), signature.revision)  # noqa: SLF001
         if signature.revision is not None and later
         else "none"
     )
@@ -1085,165 +1070,3 @@ def _trusted(
         current = parent
     problems.append("the certificate chain is longer than pyropdf follows")
     return False
-
-
-def _classify_documents(before: Document, after: Document, written: set[int]) -> str:
-    appearances = _appearance_objects(after)
-    level = 0
-    for number in sorted(written):
-        old = before.objects.get(number) if number in before.objects else None
-        new = after.objects.get(number) if number in after.objects else None
-        if new is None:
-            if old is not None:
-                return "other"
-            continue
-        if old is not None and _shape(old, 0) == _shape(new, 0):
-            continue
-        level = max(level, _object_level(old, new, number in appearances))
-        if level == len(_LEVELS) - 1:
-            break
-    return _LEVELS[level]
-
-
-def _classify(
-    document: Document,
-    revision: int,
-    before_data: bytes,
-    after_data: bytes,
-    written: set[int],
-) -> str:
-    """Return how the objects written after the signed revision modify it, as pyHanko's levels name them."""
-    from pyropdf._document import open as open_document  # noqa: PLC0415
-
-    revs = document.revisions
-    if 0 <= revision < len(revs):
-        with revs[revision].open() as before, revs[-1].open() as after:
-            return _classify_documents(before, after, written)
-    with (
-        open_document(before_data, limits=document.limits) as before,
-        open_document(after_data, limits=document.limits) as after,
-    ):
-        return _classify_documents(before, after, written)
-
-
-def _is_invisible_timestamp_widget(item: object) -> bool:
-    """Return whether ``item`` is an invisible widget annotation of a ``/DocTimeStamp`` field."""
-    if not isinstance(item, Dictionary) or isinstance(item, Stream):
-        return False
-    if item.get("Subtype") != "Widget" or item.get("FT") != "Sig" or "AP" in item:
-        return False
-    rect = item.get("Rect")
-    if not isinstance(rect, Array) or len(rect) != 4:  # noqa: PLR2004
-        return False
-    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) == 0.0 for v in rect):
-        return False
-    val = item.get("V")
-    return isinstance(val, Dictionary) and is_timestamp_sig(val)
-
-
-def _fields_only_added_invisible_timestamps(old: Any, new: Any) -> bool:  # noqa: ANN401
-    old_refs = [item.xref for item in old or () if isinstance(item, Dictionary)]
-    new_items = [item for item in new or () if isinstance(item, Dictionary)]
-    kept = {item.xref for item in new_items}
-    if len(old_refs) != len(old or ()) or not kept.issuperset(old_refs):
-        return False
-    added = [item for item in new_items if item.xref not in set(old_refs)]
-    return all(_is_invisible_timestamp_widget(item) for item in added)
-
-
-def _acroform_level(old: Any, new: Any) -> int:  # noqa: ANN401
-    if not isinstance(new, Dictionary):
-        return 2
-    if old is None:
-        changed = set(new)
-        old_fields = None
-    elif isinstance(old, Dictionary):
-        changed = {key for key in set(old) | set(new) if _shape(old.get(key), 1) != _shape(new.get(key), 1)}
-        old_fields = old.get("Fields")
-    else:
-        return 2
-    if changed <= {"Fields", "SigFlags"} and _fields_only_added_invisible_timestamps(old_fields, new.get("Fields")):
-        return 0
-    return 1 if changed <= _FILLING_KEYS else 2
-
-
-def _changed_dict_level(kind: object, old: Dictionary, new: Dictionary, changed: set[str]) -> int:
-    if kind == "Catalog":
-        rest = changed - _SIGNING_KEYS
-        if not rest:
-            return 0
-        return _acroform_level(old.get("AcroForm"), new.get("AcroForm")) if rest == {"AcroForm"} else 2
-    if kind == "DSS":
-        return 0 if changed <= {"Type", "VRI", "Certs", "OCSPs", "CRLs"} else 2
-    if kind == "Page":
-        return _annotations_level(old.get("Annots"), new.get("Annots")) if changed <= {"Annots"} else 2
-    if changed <= {"Fields", "SigFlags"} and _fields_only_added_invisible_timestamps(
-        old.get("Fields"), new.get("Fields")
-    ):
-        return 0
-    return 1 if changed <= _FILLING_KEYS else 2
-
-
-def _object_level(old: Any, new: Any, appearance: bool) -> int:  # noqa: ANN401, FBT001
-    """Return the level of one written object: ``old`` is ``None`` for a new one."""
-    kind = new.get("Type") if isinstance(new, Dictionary) else None
-    subtype = new.get("Subtype") if isinstance(new, Dictionary) else None
-    annotation = isinstance(new, Dictionary) and not isinstance(new, Stream) and "Rect" in new and subtype is not None
-    if annotation and subtype != "Widget":
-        return 2
-    if old is None:
-        if _is_invisible_timestamp_widget(new):
-            return 0
-        return 1 if annotation or (isinstance(new, Dictionary) and ("FT" in new or kind == "Sig")) else 0
-    if not isinstance(new, Dictionary) or not isinstance(old, Dictionary):
-        return 2
-    if isinstance(new, Stream):
-        return 1 if appearance and subtype == "Form" else 2
-    changed = {key for key in set(old) | set(new) if _shape(old.get(key), 1) != _shape(new.get(key), 1)}
-    return _changed_dict_level(kind, old, new, changed)
-
-
-def _annotations_level(old: Any, new: Any) -> int:  # noqa: ANN401
-    """Return the level of a page's changed ``/Annots``: form filling when it only adds widgets."""
-    old_refs = [item.xref for item in old or () if isinstance(item, Dictionary)]
-    new_items = [item for item in new or () if isinstance(item, Dictionary)]
-    kept = {item.xref for item in new_items}
-    if len(old_refs) != len(old or ()) or not kept.issuperset(old_refs):
-        return 2
-    added = [item for item in new_items if item.xref not in set(old_refs)]
-    if all(_is_invisible_timestamp_widget(item) for item in added):
-        return 0
-    return 1 if all(item.get("Subtype") == "Widget" for item in added) else 2
-
-
-def _appearance_objects(document: Document) -> set[int]:
-    """Return the objects that the annotations' appearance dictionaries name directly or in their states."""
-    out: set[int] = set()
-    for page in document.pages:
-        annotations = page.obj.get("Annots")
-        for annotation in annotations if isinstance(annotations, Array) else ():
-            appearance = annotation.get("AP") if isinstance(annotation, Dictionary) else None
-            if not isinstance(appearance, Dictionary):
-                continue
-            for state in appearance.values():
-                values = state.values() if isinstance(state, Dictionary) and not isinstance(state, Stream) else [state]
-                for count, value in enumerate(values):
-                    if count == _MAX_APPEARANCE_OBJECTS:
-                        break
-                    if isinstance(value, Stream) and value.xref is not None:
-                        out.add(value.xref)
-    return out
-
-
-def _shape(value: Any, depth: int) -> Any:  # noqa: ANN401
-    """Return a comparable form of a PDF value: references by number, streams with their stored data."""
-    if isinstance(value, (Dictionary, Array)):
-        if depth and value.is_indirect:
-            return ("ref", value.xref)
-        if depth > _MAX_SHAPE_DEPTH:
-            return ("deep",)
-        if isinstance(value, Array):
-            return tuple(_shape(item, depth + 1) for item in value)
-        items = tuple(sorted((str(key), _shape(item, depth + 1)) for key, item in value.items()))
-        return (items, value.read(decode=False, max_size=None)) if isinstance(value, Stream) else items
-    return (type(value).__name__, value)

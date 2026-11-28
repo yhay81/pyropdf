@@ -4,15 +4,18 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
+use pyropdf_engine::changes::{
+    self, archival_colour as engine_archival_colour, parse_xmp, validate_print_profile,
+};
 use pyropdf_schema::Version as PdfVersion;
 use pyropdf_schema::check::{Graph, Report, View, check};
 use pyropdf_store::Error;
 use pyropdf_store::budget::{Budget, LimitCode};
-use pyropdf_store::value::Value;
+use pyropdf_store::value::{Reference, Value};
 use pyropdf_store::version::Version;
 
 use crate::document::{_Document, header_version};
-use crate::errors::store_error;
+use crate::errors::{PdfError, store_error};
 
 /// One defect: the object (`None` for the trailer), the path inside it, the
 /// Arlington clause, the specification clause, the kind, and the message.
@@ -203,4 +206,73 @@ fn parse_version(text: &[u8]) -> Option<PdfVersion> {
         major: major.parse().ok()?,
         minor: minor.parse().ok()?,
     })
+}
+
+fn change_error(error: changes::Error) -> PyErr {
+    match error {
+        changes::Error::Store(error) => store_error(&error),
+        changes::Error::Pdf(message) => PdfError::new_err(message),
+    }
+}
+
+/// Screens `document` for used uncalibrated device colour spaces under `claim`.
+#[pyfunction]
+pub fn archival_colour(
+    py: Python<'_>,
+    document: &_Document,
+    claim: &str,
+) -> PyResult<(Option<&'static str>, bool)> {
+    crate::errors::boundary(|| {
+        let version = document.reading()?;
+        let budget = document.budget();
+        py.detach(|| engine_archival_colour(&version, claim, &budget).map_err(change_error))
+    })?
+}
+
+/// Validates an embedded PDF/X-4 or PDF/VT-1 ICC profile stream under the
+/// document's decode and memory budgets.
+#[pyfunction]
+pub fn icc_problem(
+    py: Python<'_>,
+    document: &_Document,
+    root: (u32, u16),
+) -> PyResult<Option<(&'static str, &'static str)>> {
+    crate::errors::boundary(|| {
+        let version = document.reading()?;
+        let budget = document.budget();
+        let reference = Reference::new(root.0, root.1);
+        py.detach(|| validate_print_profile(&version, reference, &budget).map_err(change_error))
+    })?
+}
+
+type XmpClaimsTuple = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Parses an XMP metadata packet and returns `(pdfa_part, pdfa_conformance,
+/// pdfua_part, pdfx_version, pdfvt_version)`.
+#[pyfunction]
+pub fn xmp_profiles(
+    py: Python<'_>,
+    document: &_Document,
+    packet: &[u8],
+) -> PyResult<XmpClaimsTuple> {
+    crate::errors::boundary(|| {
+        document.document()?;
+        let budget = document.budget();
+        py.detach(|| {
+            let id = parse_xmp(packet, &budget).map_err(change_error)?;
+            Ok((
+                id.pdfa_part,
+                id.pdfa_conformance,
+                id.pdfua_part,
+                id.pdfx_version,
+                id.pdfvt_version,
+            ))
+        })
+    })?
 }

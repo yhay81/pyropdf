@@ -13,8 +13,6 @@ if TYPE_CHECKING:
 
     from pyropdf._document import Document
 
-_COMPONENTS = {b"GRAY": 1, b"RGB ": 3, b"CMYK": 4}
-_ICC_HEADER_SIZE = 128
 _CHILDREN_PER_CHUNK = 8192
 # Upper bound for one visited (object number, generation) key and its share
 # of the set, plus a live iterator frame for each internal node on the path.
@@ -29,21 +27,7 @@ _NMTOKEN = re.compile(
 
 def icc_problem(stream: Stream) -> tuple[str, str] | None:
     """Return the bad ICC entry and reason, retaining stream and document decode budgets."""
-    try:
-        data = stream.read()
-    except _core.MalformedPdfError:
-        return "", "The embedded ICC output profile cannot be decoded"
-    if len(data) < _ICC_HEADER_SIZE or data[36:40] != b"acsp":
-        return "", "The embedded ICC output profile needs a complete header with the acsp signature"
-    if data[12:16] != b"prtr":
-        return "", "The embedded ICC profile must have output-device class prtr"
-    channels = _COMPONENTS.get(data[16:20])
-    if channels is None:
-        return "", "The characterized printing condition must be Gray, RGB, or CMYK"
-    count = stream.get("N")
-    if type(count) is not int or count != channels:
-        return "N", "The ICC stream component count must match its device colour model"
-    return None
+    return _core.icc_problem(stream._core(), stream._stream_root())  # noqa: SLF001
 
 
 class _InvalidHierarchyError(Exception):

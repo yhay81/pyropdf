@@ -199,3 +199,30 @@ def test_nested_forms_stop_at_the_colour_check_depth_bound() -> None:
     with pytest.raises(pyropdf.LimitError) as caught:
         doc.check()
     assert caught.value.code == "object_depth"
+
+
+def test_archival_colour_does_not_parse_operations_or_charge_fuel_in_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    doc = control("2b", "nested-default")
+
+    def fail_parse(*_args: object, **_kwargs: object) -> object:
+        msg = "archival_colour must run in Rust without Python Operations.parse"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(pyropdf._operations.Operations, "parse", fail_parse)  # noqa: SLF001
+    monkeypatch.setattr(pyropdf._core, "read_operation", fail_parse)  # noqa: SLF001
+    assert device_findings(doc) == []
+
+
+def test_inherited_page_resources_stop_at_depth_bound() -> None:
+    doc = control("2b", "rgb")
+    node = doc.pages[0].obj
+    del node["Resources"]
+    for _ in range(33):
+        parent = doc.objects[doc.objects.add({"Type": Name("Pages"), "Kids": [node], "Count": 1})]
+        node["Parent"] = parent
+        node = parent
+    with pytest.raises(pyropdf.LimitError) as caught:
+        doc.check()
+    assert caught.value.code == "object_depth"
