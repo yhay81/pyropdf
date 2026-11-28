@@ -71,7 +71,9 @@ mod _core {
     #[pymodule_export]
     use super::check::{archival_colour, icc_problem, structural_check, xmp_profiles};
     #[pymodule_export]
-    use super::content::{decode_inline_image, page_operations, parse_operations};
+    use super::content::{
+        decode_inline_image, page_operations, parse_operations, serialize_operations,
+    };
     #[pymodule_export]
     use super::document::{
         _Document, document_header_version, page_result_counts, preflight_counts, probe, web_limits,
@@ -165,7 +167,11 @@ mod _core {
     };
     #[pymodule_export]
     use super::tree::{
-        embedded_files_insert, embedded_files_remove, page_labels_write, parent_tree_append,
+        catalog_name_tree_insert, catalog_name_tree_remove, embedded_files_insert,
+        embedded_files_remove, name_tree_entries, name_tree_get, name_tree_insert, name_tree_keys,
+        name_tree_len, name_tree_remove, name_tree_validate, number_tree_entries, number_tree_get,
+        number_tree_insert, number_tree_keys, number_tree_len, number_tree_remove,
+        number_tree_validate, page_labels_write, parent_tree_append,
     };
     #[pymodule_export]
     use super::unrotate::remove_page_rotation;

@@ -167,17 +167,18 @@ class Operations(Sequence["Operation | InlineImage"]):
 
     def to_bytes(self) -> bytes:
         """Write the operations as content-stream bytes."""
-        out = bytearray()
-        previous_image = False
-        for item in self._items:
-            chunk = item._source  # noqa: SLF001 - the module's own records.
-            if chunk is None:
-                chunk = _write_image(item) if isinstance(item, InlineImage) else _write_operation(item)
-            _append(out, chunk, after_image=previous_image)
-            previous_image = isinstance(item, InlineImage)
-        if self._tail:
-            _append(out, self._tail, after_image=previous_image)
-        return bytes(out)
+        return self._to_bytes(max_size=_DEFAULT_MAX_CONTENT_SIZE)
+
+    def _to_bytes(
+        self,
+        *,
+        max_size: int | None = _DEFAULT_MAX_CONTENT_SIZE,
+        document: _core._Document | None = None,
+    ) -> bytes:
+        """Serialize operations in Rust with F6 ``content_input_size`` accounting."""
+        _validate_optional_positive_int("max_size", max_size)
+        encoded = [_encode_item(item) for item in self._items]
+        return _core.serialize_operations(encoded, self._tail, max_size, document)
 
     @overload
     def __getitem__(self, index: int) -> Operation | InlineImage: ...
@@ -316,90 +317,36 @@ def _freeze_value(value: Any, depth: int) -> Any:  # noqa: ANN401 - any operand.
     raise TypeError(msg)
 
 
-def _append(out: bytearray, chunk: bytes, *, after_image: bool) -> None:
-    """Append a chunk, separating it where the previous token would run on."""
-    if out and chunk:
-        last, first = out[-1], chunk[0]
-        if (after_image and first not in _WHITESPACE) or (
-            last not in _WHITESPACE
-            and last not in _DELIMITERS
-            and first not in _WHITESPACE
-            and first not in _DELIMITERS
-        ):
-            out += b"\n"
-    out += chunk
+def _encode_item(item: Operation | InlineImage) -> tuple[Any, ...]:
+    """Encode one operation or inline image for Rust serialization."""
+    source = item._source  # noqa: SLF001 - the module's own records.
+    if source is not None:
+        return ("r", source, isinstance(item, InlineImage))
+    if isinstance(item, InlineImage):
+        entries = [(_name_bytes(k), _encode_operand(v)) for k, v in item.dictionary.items()]
+        return ("i", entries, item.data)
+    return ("o", _name_bytes(item.operator), [_encode_operand(op) for op in item.operands])
 
 
-def _write_operation(operation: Operation) -> bytes:
-    out = bytearray()
-    for operand in operation.operands:
-        _write(out, operand)
-        out += b" "
-    out += _name_bytes(operation.operator)
-    return bytes(out)
-
-
-def _write_image(image: InlineImage) -> bytes:
-    out = bytearray(b"BI")
-    for key, value in image.dictionary.items():
-        out += b" "
-        _write(out, Name(key) if not isinstance(key, Name) else key)
-        out += b" "
-        _write(out, value)
-    out += b" ID "
-    out += image.data
-    out += b"\nEI"
-    return bytes(out)
-
-
-def _write(out: bytearray, value: Any) -> None:  # noqa: ANN401, C901, PLR0912 - any operand; one branch per value kind.
-    if value is None:
-        out += b"null"
-    elif value is True:
-        out += b"true"
-    elif value is False:
-        out += b"false"
-    elif isinstance(value, int):
-        out += str(value).encode()
-    elif isinstance(value, Real) and value.lexeme is not None:
-        out += value.lexeme
-    elif isinstance(value, Decimal):
-        out += _decimal_lexeme(value)
-    elif isinstance(value, float):
-        out += _real(value)
-    elif isinstance(value, Name):
-        out += b"/"
-        for byte in _name_bytes(value):
-            if byte in _PLAIN_NAME_BYTES:
-                out.append(byte)
-            else:
-                out += b"#%02X" % byte
-    elif isinstance(value, (str, bytes, bytearray, memoryview)):
-        data = _encode_text_string(value) if isinstance(value, str) else bytes(value)
-        out += b"("
-        for byte in data:
-            if byte in b"()\\":
-                out += b"\\" + bytes((byte,))
-            elif 0x20 <= byte < 0x7F:  # noqa: PLR2004 - printable ASCII.
-                out.append(byte)
-            else:
-                out += b"\\%03o" % byte
-        out += b")"
-    elif isinstance(value, Mapping):
-        out += b"<<"
-        for key, item in value.items():
-            _write(out, Name(key) if not isinstance(key, Name) else key)
-            out += b" "
-            _write(out, item)
-            out += b" "
-        out += b">>"
-    else:
-        out += b"["
-        for index, item in enumerate(value):
-            if index:
-                out += b" "
-            _write(out, item)
-        out += b"]"
+def _encode_operand(value: Any) -> Any:  # noqa: ANN401, PLR0911 - operands are any frozen object-model value.
+    """Convert one frozen operand to the tagged form that Rust writes."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, Real):
+        return ("f", float(value), value.lexeme)
+    if isinstance(value, Decimal):
+        return ("f", float(value), _decimal_lexeme(value))
+    if isinstance(value, float):
+        return ("f", value, None)
+    if isinstance(value, Name):
+        return ("n", _name_bytes(value))
+    if isinstance(value, str):
+        return ("s", _encode_text_string(value))
+    if isinstance(value, bytes):
+        return ("s", value)
+    if isinstance(value, Mapping):
+        return ("d", [(_name_bytes(k), _encode_operand(v)) for k, v in value.items()])
+    return ("a", [_encode_operand(item) for item in value])
 
 
 def _real(value: float) -> bytes:

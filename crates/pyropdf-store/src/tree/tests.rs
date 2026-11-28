@@ -487,3 +487,280 @@ fn tree_helpers_enforce_depth_limit_cycles_and_memory_budget() {
     assert_eq!(nums.get(2), Some(&Value::Integer(1)));
     assert_eq!(nums.get(3), Some(&Value::Reference(Reference::new(6, 0))));
 }
+
+#[test]
+fn generic_name_and_number_trees_validate_lookup_cow_and_shrink_without_mutating_shared_nodes() {
+    let doc = minimal_doc();
+    let budget = Budget::default();
+
+    // Seed a shared name-tree root referenced by two keys.
+    let shared_root: Reference;
+    {
+        let mut tx = doc.begin();
+        let mut d = Dict::new();
+        d.insert(
+            Name::from("Names"),
+            Value::Array(Array::from(vec![
+                Value::String(PdfString::literal(&b"seed"[..])),
+                Value::Integer(99),
+            ])),
+        );
+        d.insert(Name::from("Extra"), Value::Integer(7));
+        shared_root = tx.allocate().unwrap();
+        tx.write(shared_root.number(), &Value::Dict(d), &budget)
+            .unwrap();
+        tx.commit(&budget).unwrap();
+    }
+
+    let mut cur_name_root = shared_root;
+    let order: Vec<usize> = (0..75)
+        .map(|i| i * 2)
+        .chain((0..75).map(|i| i * 2 + 1))
+        .collect();
+    for &idx in &order {
+        let mut tx = doc.begin();
+        let res = insert_name_tree_cow(
+            &mut tx,
+            &Value::Reference(cur_name_root),
+            PdfString::literal(format!("k_{idx:04}").into_bytes()),
+            Value::Integer(idx as i64),
+            TreeLimits::NAMED_RESOURCES,
+            &budget,
+        )
+        .unwrap();
+        cur_name_root = res.new_root.unwrap();
+        tx.commit(&budget).unwrap();
+    }
+
+    let v = doc.current();
+    // Shared original root must still have only ("seed", 99).
+    let orig_entries = name_tree_entries(
+        &v,
+        &Value::Reference(shared_root),
+        TreeLimits::NAMED_RESOURCES,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(orig_entries.len(), 1);
+    assert_eq!(orig_entries[0].0.as_bytes(), b"seed");
+    assert_eq!(orig_entries[0].1, Value::Integer(99));
+
+    // New root must be valid, preserve Extra: 7, and resolve both guided and validated lookups.
+    validate_name_tree(
+        &v,
+        &Value::Reference(cur_name_root),
+        TreeLimits::NAMED_RESOURCES,
+        &budget,
+    )
+    .unwrap();
+    let root_obj = v.get(cur_name_root.number(), &budget).unwrap().unwrap();
+    let Value::Dict(root_dict) = root_obj.value().as_ref() else {
+        panic!("expected root dict");
+    };
+    assert_eq!(root_dict.get("Extra"), Some(&Value::Integer(7)));
+
+    let all = name_tree_entries(
+        &v,
+        &Value::Reference(cur_name_root),
+        TreeLimits::NAMED_RESOURCES,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(all.len(), 151);
+
+    for idx in [0usize, 74, 149] {
+        let key = format!("k_{idx:04}");
+        let guided = name_tree_get(
+            &v,
+            &Value::Reference(cur_name_root),
+            key.as_bytes(),
+            false,
+            TreeLimits::NAMED_RESOURCES,
+            &budget,
+        )
+        .unwrap()
+        .unwrap();
+        let validated = name_tree_get(
+            &v,
+            &Value::Reference(cur_name_root),
+            key.as_bytes(),
+            true,
+            TreeLimits::NAMED_RESOURCES,
+            &budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(guided.0, Value::Integer(idx as i64));
+        assert_eq!(validated.0, Value::Integer(idx as i64));
+    }
+
+    // Remove every key back to empty.
+    for key in all.iter().map(|(k, _, _)| k.clone()) {
+        let mut tx = doc.begin();
+        let res = remove_name_tree_cow(
+            &mut tx,
+            &Value::Reference(cur_name_root),
+            key.as_bytes(),
+            TreeLimits::NAMED_RESOURCES,
+            &budget,
+        )
+        .unwrap()
+        .unwrap();
+        tx.commit(&budget).unwrap();
+        if let Some(next_root) = res.new_root {
+            cur_name_root = next_root;
+        } else {
+            assert_eq!(key.as_bytes(), b"seed");
+            break;
+        }
+    }
+
+    // Number Tree CoW insert/lookup/remove across splits.
+    let mut cur_num_root: Value = {
+        let mut tx = doc.begin();
+        let mut d = Dict::new();
+        d.insert(Name::from("Nums"), Value::Array(Array::new()));
+        let r = tx.allocate().unwrap();
+        tx.write(r.number(), &Value::Dict(d), &budget).unwrap();
+        tx.commit(&budget).unwrap();
+        Value::Reference(r)
+    };
+    for &idx in &order {
+        let mut tx = doc.begin();
+        let res = insert_number_tree_cow(
+            &mut tx,
+            &cur_num_root,
+            (idx as i64) * 3,
+            Value::Integer(idx as i64),
+            TreeLimits::STANDARD,
+            &budget,
+        )
+        .unwrap();
+        cur_num_root = Value::Reference(res.new_root.unwrap());
+        tx.commit(&budget).unwrap();
+    }
+    let v_num = doc.current();
+    assert_canonical_number_tree(
+        &v_num,
+        match cur_num_root {
+            Value::Reference(r) => r,
+            _ => unreachable!(),
+        },
+        &budget,
+    );
+    let num_hit = number_tree_get(
+        &v_num,
+        &cur_num_root,
+        74 * 3,
+        false,
+        TreeLimits::STANDARD,
+        &budget,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(num_hit.0, Value::Integer(74));
+    assert!(
+        number_tree_get(
+            &v_num,
+            &cur_num_root,
+            74 * 3 + 1,
+            false,
+            TreeLimits::STANDARD,
+            &budget,
+        )
+        .unwrap()
+        .is_none()
+    );
+    let num_entries =
+        number_tree_entries(&v_num, &cur_num_root, TreeLimits::STANDARD, &budget).unwrap();
+    assert_eq!(num_entries.len(), 150);
+    for (i, (k, _, _)) in num_entries.iter().enumerate() {
+        assert_eq!(*k, (i as i64) * 3);
+    }
+}
+
+#[test]
+fn generic_trees_enforce_cycles_limits_and_budgets() {
+    let budget = Budget::default();
+    let trailer: Dict = [
+        (Name::from("Root"), Value::Reference(Reference::new(1, 0))),
+        (Name::from("Size"), Value::Integer(20)),
+    ]
+    .into_iter()
+    .collect();
+    let mut base = MemoryBase::new(trailer);
+    base.insert(
+        Reference::new(1, 0),
+        Bytes::new(&b"<</Type/Catalog/Pages 2 0 R>>"[..]),
+    );
+    base.insert(
+        Reference::new(2, 0),
+        Bytes::new(&b"<</Type/Pages/Kids[]/Count 0>>"[..]),
+    );
+    // Cycle in /Kids
+    base.insert(Reference::new(10, 0), Bytes::new(&b"<</Kids[11 0 R]>>"[..]));
+    base.insert(
+        Reference::new(11, 0),
+        Bytes::new(&b"<</Kids[10 0 R]/Limits[(a)(a)]>>"[..]),
+    );
+    // Bad /Limits
+    base.insert(Reference::new(12, 0), Bytes::new(&b"<</Kids[13 0 R]>>"[..]));
+    base.insert(
+        Reference::new(13, 0),
+        Bytes::new(&b"<</Names[(a) 1]/Limits[(b)(b)]>>"[..]),
+    );
+    // Non-ascending keys
+    base.insert(
+        Reference::new(14, 0),
+        Bytes::new(&b"<</Names[(b) 1 (a) 2]>>"[..]),
+    );
+    let doc = Document::new(Arc::new(base), None);
+    let v = doc.current();
+
+    assert!(
+        validate_name_tree(
+            &v,
+            &Value::Reference(Reference::new(10, 0)),
+            TreeLimits::NAMED_RESOURCES,
+            &budget
+        )
+        .is_err()
+    );
+    assert!(
+        validate_name_tree(
+            &v,
+            &Value::Reference(Reference::new(12, 0)),
+            TreeLimits::NAMED_RESOURCES,
+            &budget
+        )
+        .is_err()
+    );
+    assert!(
+        validate_name_tree(
+            &v,
+            &Value::Reference(Reference::new(14, 0)),
+            TreeLimits::NAMED_RESOURCES,
+            &budget
+        )
+        .is_err()
+    );
+
+    let tight_text = Budget::default().with_limit(LimitCode::NamedDestinationTextSize, Some(3));
+    let mut tx = doc.begin();
+    let err = insert_name_tree_cow(
+        &mut tx,
+        &Value::Dict(Dict::from_iter([(
+            Name::from("Names"),
+            Value::Array(Array::new()),
+        )])),
+        PdfString::literal(&b"abcd"[..]),
+        Value::Integer(1),
+        TreeLimits::NAMED_RESOURCES,
+        &tight_text,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.limit().map(LimitExceeded::code),
+        Some(LimitCode::NamedDestinationTextSize)
+    );
+}

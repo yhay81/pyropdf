@@ -467,3 +467,79 @@ fn every_corpus_page_reads_the_content_that_hayro_reads() {
     assert_eq!(pages_read, 156);
     assert!(operations_read > 80_000, "{operations_read}");
 }
+
+#[test]
+fn serialize_operations_round_trips_and_enforces_content_input_size() {
+    use pyropdf_store::value::{Dict, Name, PdfString, Real};
+
+    let budget = Budget::default();
+    let mut img_dict = Dict::new();
+    img_dict.insert(Name::from("W"), Value::Integer(1));
+    img_dict.insert(Name::from("H"), Value::Integer(1));
+    img_dict.insert(Name::from("BPC"), Value::Integer(8));
+    img_dict.insert(Name::from("CS"), Value::Name(Name::from("G")));
+
+    let items = [
+        ContentItem::Operation {
+            operator: b"q",
+            operands: &[],
+        },
+        ContentItem::Operation {
+            operator: b"cm",
+            operands: &[
+                Value::Integer(1),
+                Value::Integer(0),
+                Value::Integer(0),
+                Value::Integer(1),
+                Value::Real(Real::new(0.25)),
+                Value::Real(Real::new(-1e-7)),
+            ],
+        },
+        ContentItem::Operation {
+            operator: b"Tj",
+            operands: &[Value::String(PdfString::literal(&b"a(b)\\c\n\xff"[..]))],
+        },
+        ContentItem::InlineImage {
+            dict: &img_dict,
+            data: b"\x80",
+        },
+        ContentItem::Operation {
+            operator: b"Q",
+            operands: &[],
+        },
+    ];
+    let serialized = serialize_operations(&items, b"% tail", &budget).unwrap();
+    assert_eq!(
+        serialized.as_slice(),
+        b"q\n1 0 0 1 0.25 -0.0000001 cm(a\\(b\\)\\\\c\\012\\377) Tj\nBI /W 1 /H 1 /BPC 8 /CS /G ID \x80\nEI\nQ% tail"
+    );
+
+    let parsed = Operations::parse(Bytes::from(serialized.into_vec()), &budget).unwrap();
+    let roundtrip = parsed.to_bytes(&budget).unwrap();
+    assert_eq!(roundtrip.as_slice(), parsed.data().as_slice());
+
+    let tight = Budget::default().with_limit(LimitCode::ContentInputSize, Some(4));
+    let err = serialize_operations(
+        &[
+            ContentItem::Operation {
+                operator: b"q",
+                operands: &[],
+            },
+            ContentItem::Operation {
+                operator: b"Q",
+                operands: &[],
+            },
+            ContentItem::Operation {
+                operator: b"n",
+                operands: &[],
+            },
+        ],
+        b"",
+        &tight,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.limit().map(LimitExceeded::code),
+        Some(LimitCode::ContentInputSize)
+    );
+}

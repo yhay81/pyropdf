@@ -917,3 +917,52 @@ fn pretty_respects_object_depth_and_memory_budgets() {
         Some(LimitCode::MemorySize)
     );
 }
+
+#[test]
+fn content_value_matches_content_stream_syntax_and_depth_bounds() {
+    use crate::value::Real;
+
+    let budget = Budget::default();
+    let render = |val: &Value| -> Vec<u8> {
+        let mut out = BudgetVec::new(&budget);
+        super::content_value(&mut out, val).unwrap();
+        out.into_vec()
+    };
+
+    assert_eq!(render(&Value::Real(Real::new(-0.0))), b"0");
+    assert_eq!(render(&Value::Real(Real::new(2.0))), b"2");
+    assert_eq!(render(&Value::Real(Real::new(-1e-7))), b"-0.0000001");
+    assert_eq!(
+        render(&Value::Real(
+            Real::from_lexeme(Bytes::from(&b"0.50"[..])).unwrap()
+        )),
+        b"0.50"
+    );
+    assert_eq!(
+        render(&Value::Name(Name::from("F 1#\x00"))),
+        b"/F#201#23#00"
+    );
+    assert_eq!(
+        render(&Value::String(PdfString::literal(&b"a(b)\\c\n\xff"[..]))),
+        b"(a\\(b\\)\\\\c\\012\\377)"
+    );
+    let mut dict = Dict::new();
+    dict.insert(Name::from("A"), Value::Integer(1));
+    dict.insert(Name::from("B"), Value::Boolean(true));
+    assert_eq!(render(&Value::Dict(dict)), b"<</A 1 /B true >>");
+
+    // 64 levels of nesting succeeds even when ObjectValueDepth is default 32.
+    let mut deep = Value::Integer(1);
+    for _ in 0..64 {
+        deep = Value::Array(Array::from(vec![deep]));
+    }
+    assert_eq!(render(&deep).len(), 129);
+
+    let too_deep = Value::Array(Array::from(vec![deep]));
+    let mut out = BudgetVec::new(&budget);
+    let err = super::content_value(&mut out, &too_deep).unwrap_err();
+    assert_eq!(
+        err.limit().map(LimitExceeded::code),
+        Some(LimitCode::ObjectValueDepth)
+    );
+}

@@ -434,3 +434,98 @@ def test_refuse_incompatible_pdf2_navigation_promotion_without_changing_the_docu
             write_target()
         assert doc.history.save() == history
         assert doc.to_bytes(incremental=True) == before
+
+
+def test_named_resources_multi_level_splits_and_deletes_cleanly() -> None:
+    with p.Document() as doc:
+        page = doc.pages.new().obj
+        resources = doc.named_resources("Templates")
+        order = [i * 2 for i in range(70)] + [i * 2 + 1 for i in range(70)]
+        for idx in order:
+            resources[f"k_{idx:03}".encode()] = page
+        assert len(resources) == 140
+        assert list(resources) == [f"k_{i:03}".encode() for i in range(140)]
+
+        root = doc.catalog["Names"]["Templates"]
+        assert "Limits" not in root
+        assert len(root["Kids"]) >= 3
+        for kid in root["Kids"]:
+            assert len(kid["Names"]) // 2 <= 64
+            assert bytes(kid["Limits"][0]) == bytes(kid["Names"][0])
+            assert bytes(kid["Limits"][1]) == bytes(kid["Names"][-2])
+
+        # Replace an existing key and delete all keys back to empty.
+        resources[b"k_070"] = page
+        assert resources[b"k_070"] == page
+        for idx in reversed(order):
+            del resources[f"k_{idx:03}".encode()]
+        assert len(resources) == 0
+        assert "Names" not in doc.catalog
+
+
+def test_core_generic_name_and_number_tree_primitives_and_budgets() -> None:
+    from pyropdf import _core  # noqa: PLC0415
+    from pyropdf._name_resources import _decode_tree_value  # noqa: PLC0415
+    from pyropdf._objects import _decode, _encode  # noqa: PLC0415
+
+    with p.Document() as doc:
+        page = doc.pages.new().obj
+        core = doc._core()  # noqa: SLF001
+
+        # Generic Name Tree attached on a custom catalog key.
+        name_root_xref = doc.objects.add({"Names": [b"alpha", {"Page": page}]})
+        doc.catalog["CustomNames"] = doc.objects[name_root_xref]
+        cat_root = doc.catalog._root  # noqa: SLF001
+        for idx in range(70):
+            _core.name_tree_insert(
+                core,
+                cat_root,
+                [b"CustomNames"],
+                f"n_{idx:03}".encode(),
+                _encode(doc, {"Idx": idx}, 0),
+                named_resources=True,
+            )
+        _core.name_tree_validate(core, cat_root, [b"CustomNames"], named_resources=True)
+        assert _core.name_tree_len(core, cat_root, [b"CustomNames"], named_resources=True) == 71
+
+        # Lookup returns direct handle for direct dict value.
+        hit = _core.name_tree_get(core, cat_root, [b"CustomNames"], b"alpha", validate=False, named_resources=True)
+        assert hit is not None
+        h_root, h_path, tagged = hit
+        val = _decode_tree_value(doc, h_root, h_path, tagged)
+        assert isinstance(val, p.Dictionary)
+        assert val["Page"] == page
+        assert _core.name_tree_get(core, cat_root, [b"CustomNames"], b"missing", validate=False) is None
+
+        assert _core.name_tree_remove(core, cat_root, [b"CustomNames"], b"alpha", named_resources=True) is not None
+        assert _core.name_tree_remove(core, cat_root, [b"CustomNames"], b"missing", named_resources=True) is None
+
+        # Generic Number Tree over root handle.
+        doc.catalog["CustomNums"] = {"Nums": []}
+        for idx in range(70):
+            _core.number_tree_insert(core, cat_root, [b"CustomNums"], idx * 10, _encode(doc, idx, 0))
+        _core.number_tree_validate(core, cat_root, [b"CustomNums"])
+        assert _core.number_tree_len(core, cat_root, [b"CustomNums"]) == 70
+        assert _core.number_tree_keys(core, cat_root, [b"CustomNums"]) == [i * 10 for i in range(70)]
+        num_hit = _core.number_tree_get(core, cat_root, [b"CustomNums"], 350, validate=False)
+        assert num_hit is not None
+        assert _decode(doc, num_hit[2], None, 0) == 35
+        assert _core.number_tree_remove(core, cat_root, [b"CustomNums"], 350) is not None
+        assert _core.number_tree_len(core, cat_root, [b"CustomNums"]) == 69
+
+    # Depth and text-size limits under NamedResources.
+    objects: dict[int, str | bytes] = {
+        1: "<< /Type /Catalog /Pages 2 0 R >>",
+        2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+    }
+    for n in range(4, 37):
+        objects[n] = f"<< /Kids [{n + 1} 0 R] /Limits [(x) (x)] >>"
+    objects[37] = "<< /Names [(x) 3 0 R] /Limits [(x) (x)] >>"
+    objects[1] = "<< /Type /Catalog /Pages 2 0 R /Names << /Templates 4 0 R >> >>"
+    from test_attachments import build_raw_pdf  # noqa: PLC0415
+
+    with p.open(build_raw_pdf(objects)) as deep_doc:
+        with pytest.raises(p.LimitError) as depth_err:
+            list(deep_doc.named_resources("Templates"))
+        assert depth_err.value.code == "named_destination_depth"

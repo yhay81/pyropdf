@@ -510,3 +510,54 @@ def test_a_deleted_page_refuses_assigned_operations() -> None:
     with pytest.raises(pyropdf.StalePageError):
         page.operations = []
     assert len(doc.objects) == objects
+
+
+def test_operations_to_bytes_parity_and_escaping() -> None:
+    ops = Operations(
+        [
+            Operation("w", (-0.0, 2.0, 2.5, Real("0.50"), Decimal("1.25"), 1e-7, -1e-7)),
+            Operation("Tf", (Name("F#1 ()<>/[]%"), 12)),
+            Operation("Tj", (String(b"a(b)\\c\n\r\t\x00\xff"),)),
+            Operation("BDC", (Name("Span"), {"Empty": {}, "Nested": [1, True, None, "é"]})),
+            InlineImage({"W": 2, "H": 1, "BPC": 8, "CS": Name("G")}, b"\x00\xff"),
+            Operation("Do", (Name("Im0"),)),
+            InlineImage({"W": 1, "H": 1, "BPC": 8, "CS": Name("G")}, b"\x80"),
+        ],
+        tail=b"% trailing",
+    )
+    encoded = ops.to_bytes()
+    assert b"0 2 2.5 0.50 1.25 0.0000001 -0.0000001 w/F#231#20#28#29#3C#3E#2F#5B#5D#25 12 Tf" in encoded
+    assert b"(a\\(b\\)\\\\c\\012\\015\\011\\000\\377) Tj" in encoded
+    assert b"<<>>" in encoded
+    assert b"BI /W 2 /H 1 /BPC 8 /CS /G ID \x00\xff\nEI\n/Im0 Do\n" in encoded
+    assert encoded.endswith(b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x80\nEI\n% trailing")
+
+    reread = Operations.parse(encoded)
+    assert reread.to_bytes() == encoded
+    assert Operations.parse(reread.to_bytes()) == reread
+
+
+def test_operations_to_bytes_enforces_content_input_size_and_memory_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
+    ops = Operations([Operation("q"), Operation("Q"), Operation("n")])
+    assert ops._to_bytes(max_size=5) == b"q\nQ\nn"  # noqa: SLF001
+    with pytest.raises(pyropdf.LimitError) as caught:
+        ops._to_bytes(max_size=4)  # noqa: SLF001
+    assert caught.value.code == "content_input_size"
+
+    # Inline image payload size also triggers content_input_size before allocation.
+    big_img = Operations([InlineImage({"W": 1, "H": 1, "BPC": 8, "CS": Name("G")}, b"x" * 100)])
+    with pytest.raises(pyropdf.LimitError) as img_err:
+        big_img._to_bytes(max_size=64)  # noqa: SLF001
+    assert img_err.value.code == "content_input_size"
+
+    # Default limit on Operations.to_bytes() respects _DEFAULT_MAX_CONTENT_SIZE.
+    monkeypatch.setattr("pyropdf._operations._DEFAULT_MAX_CONTENT_SIZE", 4)
+    with pytest.raises(pyropdf.LimitError) as default_err:
+        ops.to_bytes()
+    assert default_err.value.code == "content_input_size"
+
+    # Document memory_size budget is observed when serializing against a document.
+    tight_doc = pyropdf.Document(limits=pyropdf.DocumentLimits(max_memory_size=64))
+    with pytest.raises(pyropdf.LimitError) as mem_err:
+        Operations([Operation("Tj", (String(b"x" * 256),))])._to_bytes(document=tight_doc._core())  # noqa: SLF001
+    assert mem_err.value.code == "memory_size"

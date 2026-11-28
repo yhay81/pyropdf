@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pyropdf import _core
 from pyropdf._attachments import _version
 from pyropdf._errors import MalformedPdfError
 from pyropdf._metadata import _require_version
-from pyropdf._objects import Array, Dictionary, Name, Stream, String, _catalog, _unlocked
+from pyropdf._objects import (
+    _CONTAINERS,
+    Array,
+    Dictionary,
+    Name,
+    Stream,
+    _catalog,
+    _decode,
+    _encode,
+    _unlocked,
+)
 
 if TYPE_CHECKING:
     from pyropdf._document import Document
@@ -26,97 +35,6 @@ _RESOURCE_VERSIONS = {
     "Renditions": (1, 5),
 }
 _DEPRECATED = frozenset({"IDS", "URLS", "AlternatePresentations"})
-_LEAF_SIZE = 64
-
-
-@dataclass(slots=True)
-class _Node:
-    obj: Dictionary
-    parent: _Node | None
-    index: int
-    first: bytes | None = None
-    last: bytes | None = None
-
-
-def _read_leaf(
-    node: _Node,
-    names: Array,
-    pairs: dict[bytes, tuple[_Node, int]],
-    previous: bytes | None,
-    budget: _core._OperationBudget,
-) -> bytes | None:
-    budget.check("named_destination_count", len(pairs) + len(names) // 2)
-    budget.charge("memory_size", 128 * (len(names) // 2))
-    for index in range(0, len(names), 2):
-        key = names[index]
-        if not isinstance(key, String) or (previous is not None and key <= previous):
-            msg = "catalog name tree keys must be unique byte strings in ascending order"
-            raise MalformedPdfError(msg)
-        budget.charge("named_destination_text_size", len(key))
-        previous = bytes(key)
-        if node.first is None:
-            node.first = previous
-        node.last = previous
-        pairs[previous] = (node, index)
-    return previous
-
-
-def _scan(root: Dictionary, budget: _core._OperationBudget) -> tuple[dict[bytes, tuple[_Node, int]], list[_Node]]:
-    pairs: dict[bytes, tuple[_Node, int]] = {}
-    nodes: list[_Node] = []
-    stack = [(_Node(root, None, 0), 1)]
-    seen: set[int] = set()
-    previous: bytes | None = None
-    while stack:
-        node, depth = stack.pop()
-        budget.poll()
-        budget.check("named_destination_count", len(nodes) + 1)
-        budget.check("named_destination_depth", depth)
-        obj = node.obj
-        if obj.xref is not None:
-            if obj.xref in seen:
-                msg = "the catalog name tree contains a cycle or repeated node"
-                raise MalformedPdfError(msg)
-            seen.add(obj.xref)
-        budget.charge("memory_size", 128 * (1 + len(obj)))
-        nodes.append(node)
-        names, kids = obj.get("Names"), obj.get("Kids")
-        if isinstance(names, Array) and kids is None and len(names) % 2 == 0:
-            previous = _read_leaf(node, names, pairs, previous, budget)
-        elif isinstance(kids, Array) and names is None:
-            budget.charge("named_destination_edge_count", len(kids))
-            budget.charge("memory_size", 128 * len(kids))
-            for index in reversed(range(len(kids))):
-                child = kids[index]
-                if not isinstance(child, Dictionary) or isinstance(child, Stream) or not child.is_indirect:
-                    msg = "a catalog name tree child must be an indirect dictionary"
-                    raise MalformedPdfError(msg)
-                stack.append((_Node(child, node, index), depth + 1))
-        else:
-            msg = "a catalog name tree node needs either key/value pairs or children"
-            raise MalformedPdfError(msg)
-    _check_ranges(nodes)
-    return pairs, nodes
-
-
-def _check_ranges(nodes: list[_Node]) -> None:
-    for node in reversed(nodes):
-        parent = node.parent
-        if parent is None:
-            continue
-        limits = node.obj.get("Limits")
-        if (
-            node.first is None
-            or node.last is None
-            or not isinstance(limits, Array)
-            or len(limits) != len(("lower", "upper"))
-            or not all(isinstance(v, String) for v in limits)
-            or (bytes(limits[0]), bytes(limits[1])) != (node.first, node.last)
-        ):
-            msg = "a catalog name tree child's Limits must match its first and last byte-string keys"
-            raise MalformedPdfError(msg)
-        parent.last = node.last if parent.last is None else parent.last
-        parent.first = node.first
 
 
 def _resource_key(key: object) -> bytes:
@@ -157,79 +75,15 @@ def _capture_value(document: Document, value: object, budget: _core._OperationBu
     return True
 
 
-def _edited_leaves(node: _Node, key: bytes, value: object, *, remove: bool) -> list[dict[str, object]]:
-    names = node.obj.get("Names")
-    # An empty root, including /Kids [], can receive its first leaf.
-    items = {bytes(names[i]): names[i + 1] for i in range(0, len(names), 2)} if isinstance(names, Array) else {}
-    if remove:
-        del items[key]
-    else:
-        items[key] = value
-    entries = sorted(items.items())
-    replacements = []
-    for start in range(0, len(entries), _LEAF_SIZE):
-        part = entries[start : start + _LEAF_SIZE]
-        leaf = dict(node.obj)
-        leaf.pop("Kids", None)
-        leaf.update(Names=[item for entry in part for item in entry], Limits=[part[0][0], part[-1][0]])
-        replacements.append(leaf)
-    return replacements
-
-
-def _replace_path(
-    doc: Document, node: _Node, replacements: list[dict[str, object]]
-) -> tuple[Dictionary | None, list[int]]:
-    retired = []
-    while node.parent is not None:
-        if node.obj.xref is not None:
-            retired.append(node.obj.xref)
-        parent = node.parent
-        kids = list(parent.obj["Kids"])
-        kids[node.index : node.index + 1] = [doc.objects[doc.objects.add(rep)] for rep in replacements]
-        replacements = []
-        if kids:
-            updated = dict(parent.obj)
-            low, high = kids[0].get("Limits"), kids[-1].get("Limits")
-            if not isinstance(low, Array) or not len(low) or not isinstance(high, Array) or len(high) != 2:  # noqa: PLR2004 - inclusive lower and upper bounds.
-                msg = "name tree children must declare key limits"
-                raise MalformedPdfError(msg)
-            updated.update(Kids=kids, Limits=[low[0], high[1]])
-            replacements.append(updated)
-        node = parent
-    if node.obj.xref is not None:
-        retired.append(node.obj.xref)
-    if not replacements:
-        return None, retired
-    if len(replacements) == 1:
-        root = replacements[0]
-        root.pop("Limits", None)
-    else:
-        root = dict(node.obj)
-        root.pop("Names", None)
-        root.pop("Limits", None)
-        root["Kids"] = [doc.objects[doc.objects.add(rep)] for rep in replacements]
-    return doc.objects[doc.objects.add(root)], retired
-
-
-def _publish(doc: Document, owner: Dictionary, kind: str, tree: Dictionary | None, retired: list[int]) -> None:
-    catalog = _catalog(doc)
-    # A direct name dictionary belongs only to this catalog. Detach an
-    # indirect one so other owners retain the original names and lexemes.
-    replacement = doc.objects[doc.objects.add(owner)] if owner.is_indirect else owner
-    if tree is None:
-        del replacement[kind]
-    else:
-        replacement[kind] = tree
-    if owner.xref is not None:
-        retired.append(owner.xref)
-    if not replacement:
-        del catalog["Names"]
-        if replacement.xref is not None:
-            retired.append(replacement.xref)
-    elif owner.is_indirect:
-        catalog["Names"] = replacement
-    if retired:
-        _core.object_free_nominated(_unlocked(doc), retired)
+def _decode_tree_value(
+    document: Document,
+    leaf_root: tuple[int, int] | None,
+    leaf_path: list[int | bytes],
+    tagged_val: object,
+) -> Any:  # noqa: ANN401 - a PDF value is any of several types.
+    if isinstance(tagged_val, tuple) and tagged_val[0] in _CONTAINERS and tagged_val[1] is None:
+        return _CONTAINERS[tagged_val[0]](document, leaf_root, tuple(leaf_path))
+    return _decode(document, tagged_val, None, 0)
 
 
 class NamedResources(Mapping[bytes, object]):
@@ -264,27 +118,38 @@ class NamedResources(Mapping[bytes, object]):
             raise MalformedPdfError(msg)
         return root
 
-    def _entries(self, budget: _core._OperationBudget) -> tuple[dict[bytes, tuple[_Node, int]], list[_Node]]:
-        root = self._root()
-        return ({}, []) if root is None else _scan(root, budget)
-
     def __iter__(self) -> Iterator[bytes]:
         """Return the raw keys in PDF byte order."""
-        return iter(_core.read_operation(_unlocked(self._document), lambda budget: list(self._entries(budget)[0])))
+        root = self._root()
+        if root is None:
+            return iter(())
+        return iter(_core.name_tree_keys(_unlocked(self._document), root._root, list(root._path), named_resources=True))  # noqa: SLF001
 
     def __len__(self) -> int:
         """Return the number of entries."""
-        return _core.read_operation(_unlocked(self._document), lambda budget: len(self._entries(budget)[0]))
+        root = self._root()
+        if root is None:
+            return 0
+        return _core.name_tree_len(_unlocked(self._document), root._root, list(root._path), named_resources=True)  # noqa: SLF001
 
     def __getitem__(self, key: bytes) -> object:
         """Return the referenced PDF object; a missing key raises :class:`KeyError`."""
         raw = _resource_key(key)
-
-        def read(budget: _core._OperationBudget) -> object:
-            node, index = self._entries(budget)[0][raw]
-            return node.obj["Names"][index + 1]
-
-        return _core.read_operation(_unlocked(self._document), read)
+        root = self._root()
+        if root is None:
+            raise KeyError(raw)
+        found = _core.name_tree_get(
+            _unlocked(self._document),
+            root._root,  # noqa: SLF001
+            list(root._path),  # noqa: SLF001
+            raw,
+            validate=True,
+            named_resources=True,
+        )
+        if found is None:
+            raise KeyError(raw)
+        leaf_root, leaf_path, tagged_val = found
+        return _decode_tree_value(self._document, leaf_root, leaf_path, tagged_val)
 
     def __setitem__(self, key: bytes, value: object) -> None:
         """Insert or replace one resource, preserving the other names and trees."""
@@ -297,50 +162,19 @@ class NamedResources(Mapping[bytes, object]):
     def _edit(self, key: bytes, value: object, *, remove: bool) -> None:
         doc, kind = self._document, self._kind
         with doc.transaction("edit catalog named resource"):
-
-            def prepare(budget: _core._OperationBudget) -> tuple[dict[bytes, tuple[_Node, int]], list[_Node]]:
-                budget.check("named_destination_text_size", len(key))
-                budget.charge("memory_size", len(key))
-                indexed, tree_nodes = self._entries(budget)
-                if not remove and key not in indexed:
-                    budget.check("named_destination_count", len(indexed) + 1)
-                    budget.charge("named_destination_text_size", len(key))
-                if not remove:
-                    self._validate_value(value, budget)
-                return indexed, tree_nodes
-
-            pairs, nodes = _core.read_operation(_unlocked(doc), prepare)
-            existing = pairs.get(key)
-            if remove and existing is None:
-                raise KeyError(key)
-            catalog = _catalog(doc)
-            owner = catalog.get("Names")
-            if not remove:
-                if existing is None and kind in _DEPRECATED and _version(doc) >= (2, 0):
-                    msg = f"new {kind} resource entries are deprecated in PDF 2.0"
-                    raise ValueError(msg)
-                _require_version(doc, catalog, _RESOURCE_VERSIONS[kind])
-            if not nodes:
-                tree = doc.objects[doc.objects.add({"Names": [key, value]})]
-                if owner is None:
-                    catalog["Names"] = {kind: tree}
-                else:
-                    _publish(doc, owner, kind, tree, [])
+            if remove:
+                _core.catalog_name_tree_remove(_unlocked(doc), kind, key)
                 return
-            node = (
-                existing[0]
-                if existing
-                else next(
-                    (n for n in nodes if n.last is not None and n.last >= key and "Names" in n.obj),
-                    nodes[-1],
-                )
-            )
-            replacements = _edited_leaves(node, key, value, remove=remove)
-            tree, retired = _replace_path(doc, node, replacements)
-            if not isinstance(owner, Dictionary):
-                msg = "the catalog resource tree has no name dictionary"
-                raise MalformedPdfError(msg)
-            _publish(doc, owner, kind, tree, retired)
+
+            def apply(budget: _core._OperationBudget) -> None:
+                budget.check("named_destination_text_size", len(key))
+                self._validate_value(value, budget)
+                allow_new = not (kind in _DEPRECATED and _version(doc) >= (2, 0))
+                encoded = _encode(doc, value, 0)
+                _core.catalog_name_tree_insert(_unlocked(doc), kind, key, encoded, allow_new)
+                _require_version(doc, _catalog(doc), _RESOURCE_VERSIONS[kind])
+
+            _core.read_operation(_unlocked(doc), apply)
 
     def _validate_value(self, value: object, budget: _core._OperationBudget) -> None:
         if self._kind == "Dests":

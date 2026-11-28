@@ -56,8 +56,16 @@ pub(crate) enum Step {
     Index(usize),
 }
 
+pub(crate) fn step_name_path<'a>(
+    scratch: &'a mut [NameStep; pyropdf_store::value::MAX_NESTING + 1],
+    path: &[Step],
+    tail: Option<NameStep>,
+) -> PyResult<&'a [NameStep]> {
+    name_path(scratch, path, tail)
+}
+
 impl Step {
-    fn name_step(&self) -> NameStep {
+    pub(crate) fn name_step(&self) -> NameStep {
         match self {
             Self::Key(key) => NameStep::key(key),
             Self::Index(at) => NameStep::Index(*at),
@@ -121,7 +129,7 @@ fn describe(root: Root, path: &[Step]) -> String {
     text
 }
 
-fn stale(root: Root, path: &[Step]) -> PyErr {
+pub(crate) fn stale(root: Root, path: &[Step]) -> PyErr {
     StaleObjectError::new_err(format!(
         "{} is no longer in the document; look it up again",
         describe(root, path)
@@ -130,7 +138,7 @@ fn stale(root: Root, path: &[Step]) -> PyErr {
 
 /// Returns the value of `root` in `version`, or refuses a root that the
 /// version no longer has.
-fn root_value(
+pub(crate) fn root_value(
     version: &Version,
     root: Root,
     path: &[Step],
@@ -206,7 +214,7 @@ pub fn object_reference_xobjects<'py>(
 
 /// Returns the child at `step` of an array, a dictionary, or a stream's
 /// dictionary.
-fn child<'v>(value: &'v Value, step: &Step) -> Option<&'v Value> {
+pub(crate) fn child<'v>(value: &'v Value, step: &Step) -> Option<&'v Value> {
     match (value, step) {
         (Value::Dict(dict), Step::Key(key)) => dict.get(key),
         (Value::Stream(stream), Step::Key(key)) => stream.dict().get(key),
@@ -248,7 +256,7 @@ pub(crate) fn resolve_dict(
 
 /// Walks `path` from `value` to a direct array or dictionary, or refuses a
 /// path that no longer leads to one.
-fn walk<'v>(value: &'v Value, root: Root, path: &[Step]) -> PyResult<&'v Value> {
+pub(crate) fn walk<'v>(value: &'v Value, root: Root, path: &[Step]) -> PyResult<&'v Value> {
     let mut current = value;
     for step in path {
         current = child(current, step)
@@ -258,7 +266,11 @@ fn walk<'v>(value: &'v Value, root: Root, path: &[Step]) -> PyResult<&'v Value> 
     Ok(current)
 }
 
-fn walk_mut<'v>(value: &'v mut Value, root: Root, path: &[Step]) -> PyResult<&'v mut Value> {
+pub(crate) fn walk_mut<'v>(
+    value: &'v mut Value,
+    root: Root,
+    path: &[Step],
+) -> PyResult<&'v mut Value> {
     let mut current = value;
     for step in path {
         current = child_mut(current, step)
@@ -305,7 +317,7 @@ pub(crate) fn reference_target(
 
 /// Returns `value` in the tagged form, resolving a reference; `indirect`
 /// names the object that holds a container, `None` for a direct one.
-fn tagged<'py>(
+pub(crate) fn tagged<'py>(
     py: Python<'py>,
     version: &Version,
     value: &Value,
@@ -447,7 +459,7 @@ pub(crate) fn input_bytes(bytes: &Bound<'_, PyBytes>, budget: &Budget) -> PyResu
 
 /// Writes `value` as the root of a handle: the trailer, or an object that
 /// must still have its generation.
-fn write_root(
+pub(crate) fn write_root(
     transaction: &mut Transaction,
     root: Root,
     path: &[Step],

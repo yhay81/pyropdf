@@ -10,8 +10,8 @@ from urllib.parse import quote_from_bytes, unquote_to_bytes
 
 from pyropdf import _core
 from pyropdf._errors import MalformedPdfError
-from pyropdf._name_resources import _scan
-from pyropdf._objects import Array, Dictionary, String, _unlocked
+from pyropdf._name_resources import _decode_tree_value
+from pyropdf._objects import Array, Dictionary, Stream, String, _unlocked
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -136,16 +136,24 @@ def _value(name: str, encoded: str) -> int | str | bytes | tuple[str | float, ..
     return text
 
 
-def _indexed_structure_id(root: Dictionary, identifier: bytes, budget: _core._OperationBudget) -> Dictionary | None:
+def _indexed_structure_id(root: Dictionary, identifier: bytes, _budget: _core._OperationBudget) -> Dictionary | None:
     tree = root.get("IDTree")
-    if isinstance(tree, Dictionary):
+    if isinstance(tree, Dictionary) and not isinstance(tree, Stream):
+        doc = root._document  # noqa: SLF001 - IDTree belongs to this document.
         try:
-            pairs, _ = _scan(tree, budget)
+            hit = _core.name_tree_get(
+                _unlocked(doc),
+                tree._root,  # noqa: SLF001
+                list(tree._path),  # noqa: SLF001
+                identifier,
+                validate=True,
+                named_resources=True,
+            )
         except MalformedPdfError:
             return None
-        if identifier in pairs:
-            leaf, at = pairs[identifier]
-            found = leaf.obj["Names"][at + 1]
+        if hit is not None:
+            leaf_root, leaf_path, tagged_val = hit
+            found = _decode_tree_value(doc, leaf_root, leaf_path, tagged_val)
             if isinstance(found, Dictionary) and found.get("ID") == identifier and "S" in found:
                 return found
     return None
