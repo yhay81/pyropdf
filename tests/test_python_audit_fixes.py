@@ -527,8 +527,9 @@ def test_text_edit_probe_overrides_inherited_rotate() -> None:
     parent["Rotate"] = 90
     assert "Rotate" not in page.obj
 
-    probed = _text_edit._Font(doc.objects[font_xref], True)  # noqa: SLF001, FBT003
-    _text_edit._probe(page, [probed])  # noqa: SLF001
+    editor = _text_edit._Editor(page, "Hello", "Happy", None, None)  # noqa: SLF001
+    editor.read()
+    probed = next(iter(editor.fonts.values()))
     assert probed.advances[ord("l")] == pytest.approx(222.0, abs=5.0)
     assert probed.advances[ord("H")] == pytest.approx(722.0, abs=5.0)
 
