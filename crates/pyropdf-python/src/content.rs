@@ -9,16 +9,21 @@
 //! for a name, `("s", bytes)` for a string, `("a", items)` for an array, and
 //! `("d", entries)` for a dictionary, whose entries are `(key, value)`.
 
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBool, PyBytes, PyList, PyTuple};
 use pyo3::{IntoPyObjectExt, intern};
-use pyropdf_engine::content::{Operations, PageContent};
+use pyropdf_engine::content::{
+    ContentItem, Operations, PageContent, serialize_operations as encode_operations,
+};
+use pyropdf_store::LimitExceeded;
 use pyropdf_store::budget::{Budget, BudgetVec, LimitCode};
 use pyropdf_store::memo::Reads;
-use pyropdf_store::value::{Bytes, Dict, Reference, Value};
+use pyropdf_store::value::{Array, Bytes, Dict, Name, PdfString, Real, Reference, Value};
 
 use crate::document::_Document;
 use crate::errors::{MalformedPdfError, limit_error, store_error};
+use crate::objects::input_bytes;
 
 /// The nesting of arrays and dictionaries that the store converts in
 /// content, which bounds the conversion of an operand.
@@ -262,4 +267,262 @@ fn check_depth(depth: usize) -> PyResult<()> {
         )));
     }
     Ok(())
+}
+
+enum OwnedItem {
+    Raw {
+        bytes: Vec<u8>,
+        is_inline_image: bool,
+    },
+    Operation {
+        operator: Vec<u8>,
+        operands: Vec<Value>,
+    },
+    InlineImage {
+        dict: Dict,
+        data: Vec<u8>,
+    },
+}
+
+impl OwnedItem {
+    fn as_ref(&self) -> ContentItem<'_> {
+        match self {
+            Self::Raw {
+                bytes,
+                is_inline_image,
+            } => ContentItem::Raw {
+                bytes,
+                is_inline_image: *is_inline_image,
+            },
+            Self::Operation { operator, operands } => ContentItem::Operation { operator, operands },
+            Self::InlineImage { dict, data } => ContentItem::InlineImage { dict, data },
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "each dictionary entry charges enough for its amortized backing capacity before insertion; arrays and bytes use BudgetVec"
+)]
+fn operand_value(value: &Bound<'_, PyAny>, depth: usize, budget: &Budget) -> PyResult<Value> {
+    budget.poll().map_err(|error| limit_error(&error))?;
+    if value.is_none() {
+        return Ok(Value::Null);
+    }
+    if let Ok(value) = value.cast::<PyBool>() {
+        return Ok(Value::Boolean(value.is_true()));
+    }
+    let Ok(tuple) = value.cast::<PyTuple>() else {
+        return Ok(Value::Integer(value.extract()?));
+    };
+    let tag: String = tuple.get_item(0)?.extract()?;
+    let item = |at: usize| tuple.get_item(at);
+    match tag.as_str() {
+        "f" => {
+            let number: f64 = item(1)?.extract()?;
+            let lexeme: Option<Bound<'_, PyBytes>> = item(2)?.extract()?;
+            match lexeme {
+                Some(lexeme) => Real::from_lexeme(Bytes::from(input_bytes(&lexeme, budget)?))
+                    .map(Value::Real)
+                    .ok_or_else(|| PyValueError::new_err("a real's lexeme is not a PDF real")),
+                None if number.is_finite() => Ok(Value::from(number)),
+                None => Err(PyValueError::new_err("a real must be finite")),
+            }
+        }
+        "n" => Ok(Value::Name(Name::new(input_bytes(
+            item(1)?.cast::<PyBytes>()?,
+            budget,
+        )?))),
+        "s" => Ok(Value::String(PdfString::literal(input_bytes(
+            item(1)?.cast::<PyBytes>()?,
+            budget,
+        )?))),
+        "a" | "d" if depth >= MAX_OPERAND_DEPTH => Err(limit_error(&LimitExceeded::over(
+            LimitCode::ObjectValueDepth,
+            MAX_OPERAND_DEPTH as u64,
+            depth as u64 + 1,
+        ))),
+        "a" => {
+            let items = item(1)?;
+            let items = items.cast::<PyList>()?;
+            let mut array = BudgetVec::new(budget);
+            array
+                .try_reserve_exact(items.len())
+                .map_err(|error| limit_error(&error))?;
+            for element in items.iter() {
+                array
+                    .try_push(operand_value(&element, depth + 1, budget)?)
+                    .map_err(|error| limit_error(&error))?;
+            }
+            Ok(Value::Array(Array::from(array.into_vec())))
+        }
+        "d" => {
+            let entries = item(1)?;
+            let entries = entries.cast::<PyList>()?;
+            let mut dict = Dict::new();
+            for entry in entries.iter() {
+                let (key, element): (Bound<'_, PyBytes>, Bound<'_, PyAny>) = entry.extract()?;
+                budget
+                    .charge(
+                        LimitCode::MemorySize,
+                        (4 * size_of::<(Name, Value)>()) as u64,
+                    )
+                    .map_err(|error| limit_error(&error))?;
+                dict.insert(
+                    Name::new(input_bytes(&key, budget)?),
+                    operand_value(&element, depth + 1, budget)?,
+                );
+            }
+            Ok(Value::Dict(dict))
+        }
+        _ => Err(PyTypeError::new_err(format!("unknown operand tag {tag:?}"))),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "each dictionary entry charges enough for its amortized backing capacity before insertion; bytes use BudgetVec"
+)]
+fn dict_entries(entries: &Bound<'_, PyList>, budget: &Budget) -> PyResult<Dict> {
+    let mut dict = Dict::new();
+    for entry in entries.iter() {
+        let (key, element): (Bound<'_, PyBytes>, Bound<'_, PyAny>) = entry.extract()?;
+        budget
+            .charge(
+                LimitCode::MemorySize,
+                (4 * size_of::<(Name, Value)>()) as u64,
+            )
+            .map_err(|error| limit_error(&error))?;
+        dict.insert(
+            Name::new(input_bytes(&key, budget)?),
+            operand_value(&element, 1, budget)?,
+        );
+    }
+    Ok(dict)
+}
+
+/// Serializes tagged operations and inline images into content-stream bytes
+/// with F6 output-size accounting (`content_input_size`) and the GIL released.
+#[pyfunction]
+#[pyo3(signature = (items, tail, max_size, document = None))]
+pub fn serialize_operations<'py>(
+    py: Python<'py>,
+    items: &Bound<'py, PyList>,
+    tail: &Bound<'py, PyBytes>,
+    max_size: Option<u64>,
+    document: Option<&_Document>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    crate::errors::boundary(|| {
+        let budget = match document {
+            Some(document) => {
+                document.document()?;
+                document.call_budget(&[(LimitCode::ContentInputSize, max_size)])?
+            }
+            None => Budget::default()
+                .with_limit(LimitCode::ContentInputSize, max_size)
+                .share(),
+        };
+        budget
+            .check(
+                LimitCode::ContentInputSize,
+                u64::try_from(tail.as_bytes().len()).unwrap_or(u64::MAX),
+            )
+            .map_err(|e| limit_error(&e))?;
+        let tail_bytes = input_bytes(tail, &budget)?;
+
+        let mut owned = BudgetVec::new(&budget);
+        owned
+            .try_reserve_exact(items.len())
+            .map_err(|e| limit_error(&e))?;
+
+        let mut running_min_size = tail_bytes.len();
+        for (idx, item) in items.iter().enumerate() {
+            if idx.is_multiple_of(1024) {
+                budget.poll().map_err(|e| limit_error(&e))?;
+            }
+            let tuple = item.cast::<PyTuple>()?;
+            let tag: String = tuple.get_item(0)?.extract()?;
+            let entry = match tag.as_str() {
+                "r" => {
+                    let raw: Bound<'_, PyBytes> = tuple.get_item(1)?.extract()?;
+                    let is_inline_image: bool = tuple.get_item(2)?.extract()?;
+                    running_min_size = running_min_size.saturating_add(raw.as_bytes().len());
+                    budget
+                        .check(
+                            LimitCode::ContentInputSize,
+                            u64::try_from(running_min_size).unwrap_or(u64::MAX),
+                        )
+                        .map_err(|e| limit_error(&e))?;
+                    OwnedItem::Raw {
+                        bytes: input_bytes(&raw, &budget)?,
+                        is_inline_image,
+                    }
+                }
+                "o" => {
+                    let op: Bound<'_, PyBytes> = tuple.get_item(1)?.extract()?;
+                    let args_any = tuple.get_item(2)?;
+                    let args = args_any.cast::<PyList>()?;
+                    running_min_size = running_min_size.saturating_add(op.as_bytes().len());
+                    budget
+                        .check(
+                            LimitCode::ContentInputSize,
+                            u64::try_from(running_min_size).unwrap_or(u64::MAX),
+                        )
+                        .map_err(|e| limit_error(&e))?;
+                    let mut operands = BudgetVec::new(&budget);
+                    operands
+                        .try_reserve_exact(args.len())
+                        .map_err(|e| limit_error(&e))?;
+                    for arg in args.iter() {
+                        operands
+                            .try_push(operand_value(&arg, 0, &budget)?)
+                            .map_err(|e| limit_error(&e))?;
+                    }
+                    OwnedItem::Operation {
+                        operator: input_bytes(&op, &budget)?,
+                        operands: operands.into_vec(),
+                    }
+                }
+                "i" => {
+                    let dict_any = tuple.get_item(1)?;
+                    let dict_list = dict_any.cast::<PyList>()?;
+                    let data: Bound<'_, PyBytes> = tuple.get_item(2)?.extract()?;
+                    running_min_size = running_min_size
+                        .saturating_add(data.as_bytes().len())
+                        .saturating_add(9);
+                    budget
+                        .check(
+                            LimitCode::ContentInputSize,
+                            u64::try_from(running_min_size).unwrap_or(u64::MAX),
+                        )
+                        .map_err(|e| limit_error(&e))?;
+                    OwnedItem::InlineImage {
+                        dict: dict_entries(dict_list, &budget)?,
+                        data: input_bytes(&data, &budget)?,
+                    }
+                }
+                _ => {
+                    return Err(PyTypeError::new_err(format!(
+                        "unknown operation tag {tag:?}"
+                    )));
+                }
+            };
+            owned.try_push(entry).map_err(|e| limit_error(&e))?;
+        }
+
+        let mut borrowed = BudgetVec::new(&budget);
+        borrowed
+            .try_reserve_exact(owned.len())
+            .map_err(|e| limit_error(&e))?;
+        for item in owned.iter() {
+            borrowed
+                .try_push(item.as_ref())
+                .map_err(|e| limit_error(&e))?;
+        }
+
+        let bytes = py
+            .detach(|| encode_operations(&borrowed, &tail_bytes, &budget))
+            .map_err(|e| store_error(&e))?;
+        Ok(PyBytes::new(py, &bytes))
+    })?
 }

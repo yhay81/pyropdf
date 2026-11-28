@@ -97,6 +97,22 @@ pub(crate) fn pretty_indented(
     Writer::pretty(out, base_indent).write(value)
 }
 
+/// Appends `value` to `out` in PDF content-stream operand syntax.
+///
+/// Matches the content-stream writer rules: reals omit `.0` when integer-valued
+/// and normalize `-0.0` to `0`, literal strings escape `(`, `)`, `\` and
+/// octal-escape bytes outside `0x20..=0x7E`, dictionaries separate entries with
+/// a trailing space before `>>`, and nesting is bounded by [`crate::value::MAX_NESTING`].
+pub fn content_value(out: &mut BudgetVec<'_, u8>, value: &Value) -> Result<()> {
+    Writer::content(out).write(value)
+}
+
+/// Appends `name` to `out` in canonical PDF `/Name` syntax.
+pub fn content_name(out: &mut BudgetVec<'_, u8>, name: &Name) -> Result<()> {
+    out.budget().poll()?;
+    Writer::content(out).name(name)
+}
+
 /// Writes values to one output.
 struct Writer<'o, 'b> {
     out: &'o mut BudgetVec<'b, u8>,
@@ -104,6 +120,8 @@ struct Writer<'o, 'b> {
     lexemes: bool,
     /// Whether dictionaries and nested/long arrays use multi-line indentation.
     pretty: bool,
+    /// Whether values are written in content-stream operand syntax.
+    content: bool,
     /// Extra indentation levels applied outside the root value.
     base_indent: usize,
     /// How many values the writer has written, for polling the budget.
@@ -137,6 +155,7 @@ impl<'o, 'b> Writer<'o, 'b> {
             out,
             lexemes,
             pretty: false,
+            content: false,
             base_indent: 0,
             steps: 0,
             bytes_since_poll: 0,
@@ -148,7 +167,20 @@ impl<'o, 'b> Writer<'o, 'b> {
             out,
             lexemes: false,
             pretty: true,
+            content: false,
             base_indent,
+            steps: 0,
+            bytes_since_poll: 0,
+        }
+    }
+
+    const fn content(out: &'o mut BudgetVec<'b, u8>) -> Self {
+        Self {
+            out,
+            lexemes: true,
+            pretty: false,
+            content: true,
+            base_indent: 0,
             steps: 0,
             bytes_since_poll: 0,
         }
@@ -212,10 +244,27 @@ impl<'o, 'b> Writer<'o, 'b> {
             Value::Boolean(true) => self.push(b"true")?,
             Value::Boolean(false) => self.push(b"false")?,
             Value::Integer(integer) => self.display(integer)?,
-            Value::Real(real) => self.real(real.value())?,
+            Value::Real(real) => {
+                if self.content {
+                    self.content_real(real.value())?;
+                } else {
+                    self.real(real.value())?;
+                }
+            }
             Value::Name(name) => self.name(name)?,
-            Value::String(string) => self.string(string)?,
+            Value::String(string) => {
+                if self.content {
+                    self.content_string(string.as_bytes())?;
+                } else {
+                    self.string(string)?;
+                }
+            }
             Value::Reference(reference) => {
+                if self.content {
+                    return Err(Error::malformed(
+                        "a reference cannot be written as a content operand",
+                    ));
+                }
                 self.display(reference.number())?;
                 self.push(b" ")?;
                 self.display(reference.generation())?;
@@ -247,7 +296,14 @@ impl<'o, 'b> Writer<'o, 'b> {
                     depth,
                 }));
             }
-            Value::Stream(stream) => return self.start_stream(stream, depth),
+            Value::Stream(stream) => {
+                if self.content {
+                    return Err(Error::malformed(
+                        "a stream cannot be written as a content operand",
+                    ));
+                }
+                return self.start_stream(stream, depth);
+            }
         }
         Ok(None)
     }
@@ -355,6 +411,8 @@ impl<'o, 'b> Writer<'o, 'b> {
                     if self.pretty && !*first {
                         self.push(b"\n")?;
                         self.write_indent(self.base_indent.saturating_add(*depth - 1))?;
+                    } else if self.content && !*first {
+                        self.push(b" ")?;
                     }
                     self.push(b">>")?;
                 }
@@ -418,6 +476,32 @@ impl<'o, 'b> Writer<'o, 'b> {
         Err(Error::malformed(format!(
             "hayro-syntax does not read the real {value} back exactly"
         )))
+    }
+
+    /// Writes `value` in content-stream real syntax: no exponent, `-0.0`
+    /// normalized to `0`, and integer-valued floats without `.0`.
+    fn content_real(&mut self, value: f64) -> Result<()> {
+        if !value.is_finite() {
+            return Err(Error::malformed(format!(
+                "the real {value} is not finite, which PDF cannot write"
+            )));
+        }
+        if value == 0.0 {
+            return self.push(b"0");
+        }
+        let start = self.out.len();
+        self.display(value)?;
+        if self.out[start..].contains(&b'.') && !reads_back(&self.out[start..], value) {
+            for _ in significant_digits(&self.out[start..])..EXACT_DIGITS {
+                self.push(b"0")?;
+            }
+            if !reads_back(&self.out[start..], value) {
+                return Err(Error::malformed(format!(
+                    "hayro-syntax does not read the real {value} back exactly"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Writes `name` after a solidus, as ISO 32000-2 section 7.3.5 requires:
@@ -497,6 +581,33 @@ impl<'o, 'b> Writer<'o, 'b> {
         }
     }
 
+    /// Writes `bytes` as a content-stream literal string: `(`, `)`, and `\`
+    /// escaped with a backslash, printable ASCII `0x20..0x7F` verbatim, and all
+    /// other bytes written as three-digit octal escapes.
+    fn content_string(&mut self, bytes: &[u8]) -> Result<()> {
+        self.reserve_encoded(bytes, 2, |byte| {
+            content_literal_escape(byte).map_or(1, |escape| escape.len)
+        })?;
+        self.push(b"(")?;
+        for chunk in bytes.chunks(BYTE_POLL_INTERVAL) {
+            self.out.budget().poll()?;
+            let mut rest = chunk;
+            while let Some(escape) = rest
+                .iter()
+                .position(|&byte| content_literal_escape(byte).is_some())
+            {
+                let (raw, tail) = rest.split_at(escape);
+                self.push(raw)?;
+                if let Some(escaped) = content_literal_escape(tail[0]) {
+                    self.push(escaped.as_bytes())?;
+                }
+                rest = &tail[1..];
+            }
+            self.push(rest)?;
+        }
+        self.push(b")")
+    }
+
     /// Reserves the full encoded size once, so a tight budget cannot force
     /// an input-sized reallocation for every small output chunk.
     fn reserve_encoded(
@@ -560,6 +671,17 @@ impl<'o, 'b> Writer<'o, 'b> {
     /// Refuses with `object_value_depth` an array or a dictionary at
     /// `depth` when that is deeper than the budget allows.
     fn check_depth(&self, depth: usize) -> Result<(), LimitExceeded> {
+        if self.content {
+            self.out.budget().poll()?;
+            if depth > crate::value::MAX_NESTING {
+                return Err(LimitExceeded::over(
+                    LimitCode::ObjectValueDepth,
+                    crate::value::MAX_NESTING as u64,
+                    u64::try_from(depth).unwrap_or(u64::MAX),
+                ));
+            }
+            return Ok(());
+        }
         self.out.budget().check(
             LimitCode::ObjectValueDepth,
             u64::try_from(depth).unwrap_or(u64::MAX),
@@ -648,6 +770,27 @@ fn literal_escape(byte: u8) -> Option<Escape> {
         bytes: [b'\\', named, 0, 0],
         len: 2,
     })
+}
+
+/// Returns how a content-stream literal string writes `byte` when it does not
+/// write it as itself (`()`, `\` escaped, `0x20..0x7F` verbatim, others octal).
+fn content_literal_escape(byte: u8) -> Option<Escape> {
+    match byte {
+        b'(' | b')' | b'\\' => Some(Escape {
+            bytes: [b'\\', byte, 0, 0],
+            len: 2,
+        }),
+        0x20..0x7F => None,
+        _ => Some(Escape {
+            bytes: [
+                b'\\',
+                b'0' + (byte >> 6),
+                b'0' + ((byte >> 3) & 7),
+                b'0' + (byte & 7),
+            ],
+            len: 4,
+        }),
+    }
 }
 
 /// An escape sequence of a literal string.

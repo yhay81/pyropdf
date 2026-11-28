@@ -10,6 +10,7 @@
 //! [`MAX_LEAF_PAIRS`] (`64`), and frees unreferenced retired `/Kids` nodes
 //! through [`refs::free_unreferenced`].
 
+mod generic;
 mod name;
 mod number;
 mod parent;
@@ -24,7 +25,14 @@ use crate::version::table::Table;
 use crate::version::{Transaction, Version};
 use crate::{Error, LimitExceeded, Result};
 
+pub use generic::{
+    TreeEditResult, TreeInsertOutcome, TreeLimits, TreeLocation, insert_name_tree_cow,
+    insert_name_tree_cow_checked, insert_number_tree_cow, name_tree_entries, name_tree_get,
+    number_tree_entries, number_tree_get, remove_name_tree_cow, remove_number_tree_cow,
+    validate_name_tree, validate_number_tree,
+};
 pub use name::{
+    CatalogNameTreeInsert, catalog_name_tree_insert, catalog_name_tree_remove,
     insert_catalog_embedded_files, insert_name_tree, remove_catalog_embedded_files,
     remove_name_tree, replace_catalog_embedded_files, replace_name_tree_entry,
 };

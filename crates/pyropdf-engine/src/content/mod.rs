@@ -24,11 +24,13 @@ use pyropdf_store::budget::{Budget, BudgetVec, LimitCode};
 use pyropdf_store::value::{Bytes, Value};
 use pyropdf_store::{Error, Result};
 
+mod encode;
 mod page;
 pub mod shading;
 #[cfg(test)]
 mod tests;
 
+pub use encode::{ContentItem, serialize_operations};
 pub use page::{PageContent, Part};
 
 /// How many operations the parse reads between two polls of the budget.
@@ -163,6 +165,20 @@ impl Operations {
     #[must_use]
     pub fn tail(&self) -> &[u8] {
         &self.data[self.tail_start()..]
+    }
+
+    /// Serializes these parsed operations and tail back to content-stream bytes
+    /// under `budget`.
+    pub fn to_bytes<'b>(&self, budget: &'b Budget) -> Result<BudgetVec<'b, u8>> {
+        let mut items = BudgetVec::new(budget);
+        items.try_reserve_exact(self.operations.len())?;
+        for operation in &self.operations {
+            items.try_push(ContentItem::Raw {
+                bytes: self.bytes(operation),
+                is_inline_image: operation.image.is_some(),
+            })?;
+        }
+        serialize_operations(&items, self.tail(), budget)
     }
 }
 

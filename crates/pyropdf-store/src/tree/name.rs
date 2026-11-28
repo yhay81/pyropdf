@@ -1073,3 +1073,341 @@ pub fn remove_catalog_embedded_files(
     }
     replace_catalog_embedded_files(cache, transaction, fallback_pairs, extra_candidates, budget)
 }
+
+fn free_nominated(
+    cache: &refs::Cache,
+    transaction: &mut Transaction,
+    candidates: &[u32],
+    budget: &Budget,
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let index = cache.in_transaction(transaction, budget)?;
+    let freed = refs::nominated_unreferenced(&index, candidates, budget)?;
+    for &number in freed.iter() {
+        transaction.free(number, budget)?;
+    }
+    Ok(())
+}
+
+struct CatalogNamesHolder {
+    catalog_ref: Reference,
+    catalog_dict: Dict,
+    names_object: Option<Reference>,
+    names_dict: Dict,
+}
+
+fn publish_catalog_name_tree(
+    cache: &refs::Cache,
+    transaction: &mut Transaction,
+    mut holder: CatalogNamesHolder,
+    kind: &str,
+    tree_ref: Option<Reference>,
+    mut retired: BudgetVec<'_, u32>,
+    budget: &Budget,
+) -> Result<()> {
+    if let Some(names_ref) = holder.names_object {
+        retired.try_push(names_ref.number())?;
+    }
+    if let Some(tree_ref) = tree_ref {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "sets one caller-selected resource tree key on Catalog /Names"
+        )]
+        holder
+            .names_dict
+            .insert(Name::from(kind), Value::Reference(tree_ref));
+    } else {
+        holder.names_dict.remove(kind);
+    }
+
+    if holder.names_dict.is_empty() {
+        if holder.catalog_dict.remove("Names").is_some() {
+            transaction.write(
+                holder.catalog_ref.number(),
+                &Value::Dict(holder.catalog_dict),
+                budget,
+            )?;
+        }
+    } else if holder.names_object.is_some() {
+        let new_names_ref = transaction.allocate()?;
+        transaction.write(
+            new_names_ref.number(),
+            &Value::Dict(holder.names_dict),
+            budget,
+        )?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "updates the fixed /Names entry on the catalog dictionary"
+        )]
+        holder
+            .catalog_dict
+            .insert(Name::from("Names"), Value::Reference(new_names_ref));
+        transaction.write(
+            holder.catalog_ref.number(),
+            &Value::Dict(holder.catalog_dict),
+            budget,
+        )?;
+    } else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "updates the fixed /Names entry on the catalog dictionary"
+        )]
+        holder
+            .catalog_dict
+            .insert(Name::from("Names"), Value::Dict(holder.names_dict));
+        transaction.write(
+            holder.catalog_ref.number(),
+            &Value::Dict(holder.catalog_dict),
+            budget,
+        )?;
+    }
+
+    free_nominated(cache, transaction, &retired, budget)
+}
+
+/// Outcome of `catalog_name_tree_insert`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogNameTreeInsert {
+    /// Entry inserted or replaced.
+    Written,
+    /// Key was absent and `allow_new` was `false`; no writes were made.
+    RefusedNew,
+}
+
+/// Inserts or replaces `(key, value)` in `Catalog["Names"][kind]` using
+/// copy-on-write path replacement under [`super::TreeLimits::NAMED_RESOURCES`],
+/// detaching an indirect `/Names` dictionary to preserve shared owners and
+/// retiring unreferenced replaced nodes via [`refs::nominated_unreferenced`].
+pub fn catalog_name_tree_insert(
+    cache: &refs::Cache,
+    transaction: &mut Transaction,
+    kind: &str,
+    key: PdfString,
+    value: Value,
+    allow_new: bool,
+    budget: &Budget,
+) -> Result<CatalogNameTreeInsert> {
+    use super::generic::{
+        TreeInsertOutcome, TreeLimits, insert_name_tree_cow_checked, resolve_non_null,
+    };
+
+    budget.check(
+        LimitCode::NamedDestinationTextSize,
+        key.as_bytes().len() as u64,
+    )?;
+    let (catalog_ref, mut catalog_dict) = catalog_of(transaction.version(), budget)?;
+    let (names_object, names_dict) =
+        match resolve_non_null(transaction.version(), catalog_dict.get("Names"), budget)? {
+            None => {
+                if !allow_new {
+                    return Ok(CatalogNameTreeInsert::RefusedNew);
+                }
+                budget.check(LimitCode::NamedDestinationCount, 1)?;
+                budget.charge(
+                    LimitCode::NamedDestinationTextSize,
+                    key.as_bytes().len() as u64,
+                )?;
+                let mut root_dict = Dict::new();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "single-entry root holds the fixed /Names array"
+                )]
+                root_dict.insert(
+                    Name::from("Names"),
+                    Value::Array(Array::from(vec![Value::String(key), value])),
+                );
+                let tree_ref = transaction.allocate()?;
+                transaction.write(tree_ref.number(), &Value::Dict(root_dict), budget)?;
+                let mut names = Dict::new();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "sets one caller-selected resource tree key on Catalog /Names"
+                )]
+                names.insert(Name::from(kind), Value::Reference(tree_ref));
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "sets the fixed /Names entry on the catalog dictionary"
+                )]
+                catalog_dict.insert(Name::from("Names"), Value::Dict(names));
+                transaction.write(catalog_ref.number(), &Value::Dict(catalog_dict), budget)?;
+                return Ok(CatalogNameTreeInsert::Written);
+            }
+            Some((Value::Dict(dict), names_ref)) => (names_ref.filter(|&r| r != catalog_ref), dict),
+            Some(_) => {
+                return Err(Error::malformed(
+                    "the catalog Names entry must be a dictionary",
+                ));
+            }
+        };
+
+    match names_dict.get(kind) {
+        None | Some(Value::Null) => {
+            if !allow_new {
+                return Ok(CatalogNameTreeInsert::RefusedNew);
+            }
+            budget.check(LimitCode::NamedDestinationCount, 1)?;
+            budget.charge(
+                LimitCode::NamedDestinationTextSize,
+                key.as_bytes().len() as u64,
+            )?;
+            let mut root_dict = Dict::new();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "single-entry root holds the fixed /Names array"
+            )]
+            root_dict.insert(
+                Name::from("Names"),
+                Value::Array(Array::from(vec![Value::String(key), value])),
+            );
+            let tree_ref = transaction.allocate()?;
+            transaction.write(tree_ref.number(), &Value::Dict(root_dict), budget)?;
+            publish_catalog_name_tree(
+                cache,
+                transaction,
+                CatalogNamesHolder {
+                    catalog_ref,
+                    catalog_dict,
+                    names_object,
+                    names_dict,
+                },
+                kind,
+                Some(tree_ref),
+                BudgetVec::new(budget),
+                budget,
+            )?;
+            Ok(CatalogNameTreeInsert::Written)
+        }
+        Some(existing_tree) => {
+            // Treat a dangling reference as absent, matching Python's `names.get(kind)`.
+            if matches!(existing_tree, Value::Reference(_))
+                && resolve_non_null(transaction.version(), Some(existing_tree), budget)?.is_none()
+            {
+                if !allow_new {
+                    return Ok(CatalogNameTreeInsert::RefusedNew);
+                }
+                budget.check(LimitCode::NamedDestinationCount, 1)?;
+                budget.charge(
+                    LimitCode::NamedDestinationTextSize,
+                    key.as_bytes().len() as u64,
+                )?;
+                let mut root_dict = Dict::new();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "single-entry root holds the fixed /Names array"
+                )]
+                root_dict.insert(
+                    Name::from("Names"),
+                    Value::Array(Array::from(vec![Value::String(key), value])),
+                );
+                let tree_ref = transaction.allocate()?;
+                transaction.write(tree_ref.number(), &Value::Dict(root_dict), budget)?;
+                publish_catalog_name_tree(
+                    cache,
+                    transaction,
+                    CatalogNamesHolder {
+                        catalog_ref,
+                        catalog_dict,
+                        names_object,
+                        names_dict,
+                    },
+                    kind,
+                    Some(tree_ref),
+                    BudgetVec::new(budget),
+                    budget,
+                )?;
+                return Ok(CatalogNameTreeInsert::Written);
+            }
+            let existing_tree = copy_for_edit(existing_tree, budget)?;
+            match insert_name_tree_cow_checked(
+                transaction,
+                &existing_tree,
+                key,
+                value,
+                allow_new,
+                TreeLimits::NAMED_RESOURCES,
+                budget,
+            )? {
+                TreeInsertOutcome::RefusedNew => Ok(CatalogNameTreeInsert::RefusedNew),
+                TreeInsertOutcome::Edited(res) => {
+                    publish_catalog_name_tree(
+                        cache,
+                        transaction,
+                        CatalogNamesHolder {
+                            catalog_ref,
+                            catalog_dict,
+                            names_object,
+                            names_dict,
+                        },
+                        kind,
+                        res.new_root,
+                        res.retired,
+                        budget,
+                    )?;
+                    Ok(CatalogNameTreeInsert::Written)
+                }
+            }
+        }
+    }
+}
+
+/// Removes `key` from `Catalog["Names"][kind]` using copy-on-write path
+/// replacement under [`super::TreeLimits::NAMED_RESOURCES`]. Returns `Ok(false)`
+/// when the tree or `key` is absent; returns `Ok(true)` when removed.
+pub fn catalog_name_tree_remove(
+    cache: &refs::Cache,
+    transaction: &mut Transaction,
+    kind: &str,
+    key: &[u8],
+    budget: &Budget,
+) -> Result<bool> {
+    use super::generic::{TreeLimits, remove_name_tree_cow, resolve_non_null};
+
+    let (catalog_ref, catalog_dict) = catalog_of(transaction.version(), budget)?;
+    let (names_object, names_dict) =
+        match resolve_non_null(transaction.version(), catalog_dict.get("Names"), budget)? {
+            None => return Ok(false),
+            Some((Value::Dict(dict), names_ref)) => (names_ref.filter(|&r| r != catalog_ref), dict),
+            Some(_) => {
+                return Err(Error::malformed(
+                    "the catalog Names entry must be a dictionary",
+                ));
+            }
+        };
+    let Some(existing_tree) = names_dict.get(kind) else {
+        return Ok(false);
+    };
+    if matches!(existing_tree, Value::Null)
+        || (matches!(existing_tree, Value::Reference(_))
+            && resolve_non_null(transaction.version(), Some(existing_tree), budget)?.is_none())
+    {
+        return Ok(false);
+    }
+    let existing_tree = copy_for_edit(existing_tree, budget)?;
+    let Some(res) = remove_name_tree_cow(
+        transaction,
+        &existing_tree,
+        key,
+        TreeLimits::NAMED_RESOURCES,
+        budget,
+    )?
+    else {
+        return Ok(false);
+    };
+    publish_catalog_name_tree(
+        cache,
+        transaction,
+        CatalogNamesHolder {
+            catalog_ref,
+            catalog_dict,
+            names_object,
+            names_dict,
+        },
+        kind,
+        res.new_root,
+        res.retired,
+        budget,
+    )?;
+    Ok(true)
+}
