@@ -411,6 +411,66 @@ def test_image_codec_helpers_enforce_document_budget() -> None:
             assert caught.value.code == "deadline"
 
 
+def test_image_header_and_sample_helpers_enforce_document_budget() -> None:
+    jpeg = _jpeg_bytes(16, 16)
+    png = _png_bytes(16, 16)
+    jp2 = _images._JP2_SIGNATURE + b"\x00\x00\x00\x18jp2h\x00\x00\x00\x10ihdr\x00\x00\x00\x10\x00\x00\x00\x10"  # noqa: SLF001
+    samples = bytes([1, 2, 3, 0] * 16)
+    alpha = bytes([128] * 64)
+
+    with pyropdf.Document(limits=DocumentLimits(max_memory_size=8)) as doc:
+        core = doc._core()  # noqa: SLF001
+        for call in (
+            lambda: _core.unpack_image_samples(samples, 8, 8, 1, 8, False, core),  # noqa: FBT003
+            lambda: _core.pack_image_samples(samples, 8, 2, False, core),  # noqa: FBT003
+            lambda: _core.nearest_image_samples(samples, 8, 8, 1, 4, 4, core),
+            lambda: _core.unmatte_image_samples(samples, alpha, [0.0], 1, core),
+        ):
+            with pytest.raises(LimitError) as caught:
+                call()
+            assert caught.value.code == "memory_size"
+
+    token = CancellationToken()
+    token.cancel()
+    with pyropdf.Document(limits=DocumentLimits(cancellation=token)) as doc:
+        core = doc._core()  # noqa: SLF001
+        for call in (
+            lambda: _core.jpeg_frame(jpeg, core),
+            lambda: _core.jpx_size(jp2, core),
+            lambda: _core.jp2_exif(jp2, core),
+            lambda: _core.encoded_image_size(png, core),
+            lambda: _core.unpack_image_samples(samples, 8, 8, 1, 8, False, core),  # noqa: FBT003
+            lambda: _core.pack_image_samples(samples, 8, 2, False, core),  # noqa: FBT003
+            lambda: _core.nearest_image_samples(samples, 8, 8, 1, 4, 4, core),
+            lambda: _core.unmatte_image_samples(samples, alpha, [0.0], 1, core),
+        ):
+            with pytest.raises(LimitError) as caught:
+                call()
+            assert caught.value.code == "cancelled"
+
+    with pyropdf.Document(limits=DocumentLimits(max_duration=0.005)) as doc:
+        core = doc._core()  # noqa: SLF001
+        for call in (
+            lambda: _core.jpeg_frame(jpeg, core),
+            lambda: _core.jpx_size(jp2, core),
+            lambda: _core.jp2_exif(jp2, core),
+            lambda: _core.encoded_image_size(png, core),
+            lambda: _core.unpack_image_samples(samples, 8, 8, 1, 8, False, core),  # noqa: FBT003
+            lambda: _core.pack_image_samples(samples, 8, 2, False, core),  # noqa: FBT003
+            lambda: _core.nearest_image_samples(samples, 8, 8, 1, 4, 4, core),
+            lambda: _core.unmatte_image_samples(samples, alpha, [0.0], 1, core),
+        ):
+
+            def run(_budget: _core._OperationBudget, fn: object = call) -> None:
+                time.sleep(0.015)
+                assert callable(fn)
+                fn()
+
+            with pytest.raises(LimitError) as caught:
+                _core.read_operation(core, run)
+            assert caught.value.code == "deadline"
+
+
 def test_rewrite_images_and_mask_pixels_enforce_document_limits() -> None:
     cmyk_pdf = _image_pdf(
         _jpeg_bytes(64, 64, mode="CMYK"),

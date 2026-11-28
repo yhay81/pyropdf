@@ -43,7 +43,7 @@ from pyropdf._xobjects import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator
+    from collections.abc import Callable, Generator
     from typing import BinaryIO
 
     from pyropdf._content import Image
@@ -71,14 +71,9 @@ _DATA_KEYS = (
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _JP2_SIGNATURE = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
 _J2K_SIGNATURE = b"\xff\x4f\xff\x51"
-#: JPEG markers that start a frame and state its size (ITU T.81 table B.1).
-_JPEG_FRAMES = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
 _MAX_IMAGE_ALTERNATES = 4096
 _DEVICE_SPACES = {1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}
 _CMYK = 4
-_MARKER = 0xFF
-#: The APP14 marker of Adobe's JPEGs.
-_APP14 = 0xEE
 #: The most bytes of encoded image data accepted by ``replace_image``, ``add_image``, and ``Canvas.image``.
 _MAX_IMAGE_INPUT = 268_435_456
 #: Chunk size for bounded streaming reads from files and ZIP members.
@@ -114,9 +109,6 @@ _CBZ_IMAGE_EXTENSIONS = frozenset(
 _IGNORED_ARCHIVE_FILES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 _NATURAL_SPLIT = re.compile(r"([0-9]+)")
 _PATH_SEPARATORS = re.compile(r"[/\\]")
-_MIN_PNG_IHDR_BYTES = 24
-_MAX_JP2_BOXES = 1024
-_JP2_EXIF_UUID = b"JpgTiffExif->JP2"
 _ZIP_EOCD_SIG = b"PK\x05\x06"
 _ZIP64_LOCATOR_SIG = b"PK\x06\x07"
 _ZIP64_EOCD_SIG = b"PK\x06\x06"
@@ -207,101 +199,19 @@ def page_images(page: Page, *, annotations: bool) -> list[PageImage]:
     ]
 
 
-def _jpeg_frame(data: bytes) -> tuple[int, int, int, bool]:
+def _jpeg_frame(data: bytes, *, document: Document | None = None) -> tuple[int, int, int, bool]:
     """Return a JPEG's width, height, components, and whether an Adobe marker inverts its CMYK."""
-    at, adobe = 2, False
-    while at + 4 <= len(data):
-        if data[at] != _MARKER:
-            break
-        marker = data[at + 1]
-        if marker == _MARKER:
-            at += 1
-            continue
-        (length,) = struct.unpack(">H", data[at + 2 : at + 4])
-        if marker == _APP14 and data[at + 4 : at + 9] == b"Adobe":
-            adobe = True
-        if marker in _JPEG_FRAMES and at + 10 <= len(data):
-            height, width = struct.unpack(">HH", data[at + 5 : at + 9])
-            if width <= 0 or height <= 0:
-                msg = "the JPEG frame header has non-positive dimensions"
-                raise ValueError(msg)
-            return width, height, data[at + 9], adobe
-        at += 2 + length
-    msg = "the JPEG data has no frame header"
-    raise ValueError(msg)
+    return _core.jpeg_frame(data, None if document is None else document._core())  # noqa: SLF001
 
 
-def _iter_jp2_boxes(data: bytes, start: int, end: int) -> Iterator[tuple[bytes, bytes]]:
-    """Walk ISO/IEC 15444-1 JP2 boxes inside ``data[start:end]`` within ``_MAX_JP2_BOXES``."""
-    at = start
-    seen = 0
-    while at + 8 <= end and seen < _MAX_JP2_BOXES:
-        lbox, tbox = struct.unpack(">I4s", data[at : at + 8])
-        if lbox == 0:
-            header = 8
-            box_end = end
-        elif lbox == 1:
-            if at + 16 > end:
-                break
-            (xlbox,) = struct.unpack(">Q", data[at + 8 : at + 16])
-            if xlbox < 16 or at + xlbox > end:  # noqa: PLR2004 - extended box header is 16 bytes
-                break
-            header = 16
-            box_end = at + xlbox
-        else:
-            if lbox < 8 or at + lbox > end:  # noqa: PLR2004 - minimum JP2 box header is 8 bytes
-                break
-            header = 8
-            box_end = at + lbox
-        yield tbox, data[at + header : box_end]
-        at = box_end
-        seen += 1
-
-
-def _j2k_codestream_size(data: bytes) -> tuple[int, int]:
-    """Return ``(width, height)`` from a JPEG 2000 codestream starting with SOC+SIZ."""
-    if not data.startswith(_J2K_SIGNATURE) or len(data) < 24:  # noqa: PLR2004 - SOC+SIZ header
-        msg = "the JPEG 2000 data has no image header"
-        raise ValueError(msg)
-    xsiz, ysiz, xosiz, yosiz = struct.unpack(">IIII", data[8:24])
-    width, height = xsiz - xosiz, ysiz - yosiz
-    if width > 0 and height > 0:
-        return width, height
-    msg = "the JPEG 2000 codestream header has non-positive dimensions"
-    raise ValueError(msg)
-
-
-def _jpx_size(data: bytes) -> tuple[int, int]:
+def _jpx_size(data: bytes, *, document: Document | None = None) -> tuple[int, int]:
     """Return the width and height of JPEG 2000 data, a JP2 file or a codestream."""
-    if data.startswith(_JP2_SIGNATURE):
-        codestream: bytes | None = None
-        for tbox, payload in _iter_jp2_boxes(data, 0, len(data)):
-            if tbox == b"jp2h":
-                for sub_type, sub_payload in _iter_jp2_boxes(payload, 0, len(payload)):
-                    if sub_type == b"ihdr" and len(sub_payload) >= 8:  # noqa: PLR2004
-                        height, width = struct.unpack(">II", sub_payload[:8])
-                        if width > 0 and height > 0:
-                            return width, height
-                        msg = "the JPEG 2000 image header has non-positive dimensions"
-                        raise ValueError(msg)
-            elif tbox == b"jp2c" and codestream is None:
-                codestream = payload
-        if codestream is not None:
-            return _j2k_codestream_size(codestream)
-        msg = "the JPEG 2000 data has no image header"
-        raise ValueError(msg)
-    return _j2k_codestream_size(data)
+    return _core.jpx_size(data, None if document is None else document._core())  # noqa: SLF001
 
 
-def _jp2_exif_bytes(data: bytes) -> bytes | None:
+def _jp2_exif_bytes(data: bytes, *, document: Document | None = None) -> bytes | None:
     """Return the Exif TIFF payload from a JP2 ``uuid`` box, or ``None`` if absent."""
-    if not data.startswith(_JP2_SIGNATURE):
-        return None
-    for tbox, payload in _iter_jp2_boxes(data, 0, len(data)):
-        if tbox == b"uuid" and len(payload) >= len(_JP2_EXIF_UUID) and payload[: len(_JP2_EXIF_UUID)] == _JP2_EXIF_UUID:
-            body = payload[len(_JP2_EXIF_UUID) :]
-            return body[6:] if body.startswith(b"Exif\x00\x00") else body
-    return None
+    return _core.jp2_exif(data, None if document is None else document._core())  # noqa: SLF001
 
 
 def _image_stream(document: Document, xref: int) -> Stream:
@@ -434,7 +344,7 @@ def add_image(document: Document, data: bytes | bytearray | memoryview) -> int:
 def _store_image(document: Document, stream: Stream, data: bytes) -> None:
     """Write encoded ``data`` into image ``stream``, storing JPEG and JPEG 2000 as they are."""
     if data.startswith(b"\xff\xd8\xff"):
-        width, height, components, adobe = _jpeg_frame(data)
+        width, height, components, adobe = _jpeg_frame(data, document=document)
         if components not in _DEVICE_SPACES:
             msg = f"a JPEG with {components} components has no device color space"
             raise ValueError(msg)
@@ -449,7 +359,7 @@ def _store_image(document: Document, stream: Stream, data: bytes) -> None:
             # Adobe's CMYK JPEGs store inverted samples.
             entries["Decode"] = [1, 0] * 4
     elif data.startswith((_JP2_SIGNATURE, _J2K_SIGNATURE)):
-        width, height = _jpx_size(data)
+        width, height = _jpx_size(data, document=document)
         entries = {"Width": width, "Height": height, "Filter": Name("JPXDecode")}
     elif data.startswith(_PNG_SIGNATURE):
         width, height, gray, color, alpha = _core.decode_png(document._core(), data)  # noqa: SLF001
@@ -980,97 +890,77 @@ def _source(candidate: _Candidate, stream: Stream) -> _Pixels:
             msg = f"image object {item.xref} stores {components}-component data of {width} by {height} pixels"
             raise PdfError(msg)
     else:
-        color = _unpack(stream.read(), item, keep=candidate.indexed)
+        color = _unpack(stream.read(), item, keep=candidate.indexed, document=candidate.image.page.document)
     if len(color) != item.width * item.height * item.components:
         msg = f"image object {item.xref} holds fewer samples than its size needs"
         raise PdfError(msg)
     mask = stream.get("SMask")
     if isinstance(mask, Stream) and isinstance(mask.get("Matte"), Array) and painted.alpha is not None:
-        color = _unmatte(color, painted.alpha, mask["Matte"], item.components)
+        color = _unmatte(color, painted.alpha, mask["Matte"], item.components, document=candidate.image.page.document)
     return _Pixels(item.width, item.height, item.components, color, painted.alpha)
 
 
-def _unpack(data: bytes, item: Image, *, keep: bool) -> bytes:
-    """Return stored samples of 2, 4, 8, or 16 bits as one byte each, rows unpadded.
+def _unpack(data: bytes, item: Image, *, keep: bool, document: Document | None = None) -> bytes:
+    """Return stored samples of 1, 2, 4, 8, or 16 bits as one byte each, rows unpadded.
 
-    Samples of 2 and 4 bits scale exactly to 8 bits unless ``keep``, which
-    keeps their values, as palette indexes; 16-bit samples keep their high
-    8 bits.
+    Samples of 1, 2, and 4 bits scale exactly to 8 bits unless ``keep``,
+    which keeps their values, as palette indexes; 16-bit samples keep their
+    high 8 bits.
     """
-    bits, count = item.bits, item.width * item.components
-    if bits == _BITS:
-        return data[: count * item.height]
-    if bits == _BITS * 2:
-        return data[: count * item.height * 2 : 2]
-    stride, per_byte = (count * bits + 7) // 8, 8 // bits
-    top = (1 << bits) - 1
-    scale = 1 if keep else 255 // top
-    tables = [
-        bytes(((byte >> (8 - bits * (slot + 1))) & top) * scale for byte in range(256)) for slot in range(per_byte)
-    ]
-    rows = []
-    for row in range(min(item.height, len(data) // stride)):
-        packed = data[row * stride : (row + 1) * stride]
-        rows.append(_interleave([packed.translate(table) for table in tables])[:count])
-    return b"".join(rows)
+    return _core.unpack_image_samples(
+        data,
+        item.width,
+        item.height,
+        item.components,
+        item.bits,
+        keep,
+        None if document is None else document._core(),  # noqa: SLF001
+    )
 
 
-def _pack(data: bytes, width: int, bits: int) -> bytes:
+def _pack(data: bytes, width: int, bits: int, *, quantize: bool = False, document: Document | None = None) -> bytes:
     """Return one-byte samples of ``bits`` bits packed into rows of ``width`` samples, padded to whole bytes."""
-    if bits == _BITS:
-        return data
-    per_byte = 8 // bits
-    stride = (width + per_byte - 1) // per_byte
-    rows = []
-    for at in range(0, len(data), width):
-        row = data[at : at + width].ljust(stride * per_byte, b"\0")
-        value = 0
-        for slot in range(per_byte):
-            value |= int.from_bytes(row[slot::per_byte]) << (8 - bits * (slot + 1))
-        rows.append(value.to_bytes(stride))
-    return b"".join(rows)
+    return _core.pack_image_samples(
+        data,
+        width,
+        bits,
+        quantize,
+        None if document is None else document._core(),  # noqa: SLF001
+    )
 
 
-def _nearest(pixels: _Pixels, size: tuple[int, int]) -> _Pixels:
+def _nearest(pixels: _Pixels, size: tuple[int, int], *, document: Document | None = None) -> _Pixels:
     """Resample ``pixels`` to ``size`` by the nearest sample, which keeps each value, as a palette index."""
     if size == (pixels.width, pixels.height):
         return pixels
-    width, height, components = pixels.width, pixels.height, pixels.components
-    xs = [min(width - 1, (2 * x + 1) * width // (2 * size[0])) for x in range(size[0])]
-    ys = [min(height - 1, (2 * y + 1) * height // (2 * size[1])) for y in range(size[1])]
-    picks = [x * components + channel for x in xs for channel in range(components)]
-    stride = width * components
-    color = b"".join(bytes(pixels.color[y * stride + at] for at in picks) for y in ys)
+    color = _core.nearest_image_samples(
+        pixels.color,
+        pixels.width,
+        pixels.height,
+        pixels.components,
+        size[0],
+        size[1],
+        None if document is None else document._core(),  # noqa: SLF001
+    )
     alpha = None
     if pixels.alpha is not None:
-        alpha = _resized(_Pixels(width, height, 1, pixels.alpha, None), size).color
-    return _Pixels(size[0], size[1], components, color, alpha)
+        alpha = _resized(_Pixels(pixels.width, pixels.height, 1, pixels.alpha, None), size).color
+    return _Pixels(size[0], size[1], pixels.components, color, alpha)
 
 
-def _unmatte(color: bytes, alpha: bytes, matte: Array, components: int) -> bytes:
+def _unmatte(color: bytes, alpha: bytes, matte: Array, components: int, *, document: Document | None = None) -> bytes:
     """Return samples premultiplied with a /Matte color as straight ones: c = m + (c' - m) / a (ISO 32000-2 11.6.5.3).
 
     A pixel whose alpha is 0 keeps its sample, which nothing shows.
     """
-    mattes = [
-        round(255 * min(1.0, max(0.0, float(value)))) if isinstance(value, (int, float)) else 0 for value in matte
-    ]
-    out = bytearray(color)
-    for channel, value in enumerate(mattes):
-        # One table per alpha, built as alphas appear: at most 256 of 256 entries.
-        tables: dict[int, bytes] = {}
-        for at in range(channel, len(out), components):
-            opacity = alpha[at // components]
-            if opacity in (0, 255):
-                continue
-            table = tables.get(opacity)
-            if table is None:
-                table = bytes(
-                    min(255, max(0, round(value + (sample - value) * 255 / opacity))) for sample in range(256)
-                )
-                tables[opacity] = table
-            out[at] = table[out[at]]
-    return bytes(out)
+    mattes = [float(value) if isinstance(value, (int, float)) else 0.0 for value in matte]
+    return _core.unmatte_image_samples(
+        color,
+        alpha,
+        mattes,
+        components,
+        None if document is None else document._core(),  # noqa: SLF001
+    )
 
 
 def _rewrite(
@@ -1097,7 +987,8 @@ def _rewrite(
         if isinstance(mask := stream.get(key), Stream) and key not in kept
     )
     limit = int(before * (1 - _MIN_SAVING))
-    pixels = (_nearest if candidate.indexed else _resized)(_source(candidate, stream), size)
+    source = _source(candidate, stream)
+    pixels = _nearest(source, size, document=document) if candidate.indexed else _resized(source, size)
     form = _form(
         candidate.kind, pixels.components, options, indexed=candidate.indexed, stored_samples=candidate.samples
     )
@@ -1142,14 +1033,19 @@ def _encode_candidate(candidate: _Candidate, pixels: _Pixels, form: str, options
     """Encode a candidate's resampled pixels: palette indexes at their bits, and CMYK JPEG with its source's marker."""
     bits = candidate.image.item.bits
     if candidate.indexed:
-        return _compress(_pack(pixels.color, pixels.width * pixels.components, bits), options.budget)
+        return _compress(
+            _pack(pixels.color, pixels.width * pixels.components, bits, document=options.document), options.budget
+        )
     if candidate.samples and bits < _BITS and form == "flate":
         # Resampled samples round to the nearest of their depth's levels.
-        top = (1 << bits) - 1
-        levels = bytes((value * top + 127) // 255 for value in range(256))
-        return _compress(_pack(pixels.color.translate(levels), pixels.width * pixels.components, bits), options.budget)
+        return _compress(
+            _pack(pixels.color, pixels.width * pixels.components, bits, quantize=True, document=options.document),
+            options.budget,
+        )
     stored = candidate.image.stored() if candidate.samples and form == "jpeg" else None
-    adobe = stored is not None and stored.filter == "DCTDecode" and _jpeg_frame(stored.data)[3]
+    adobe = (
+        stored is not None and stored.filter == "DCTDecode" and _jpeg_frame(stored.data, document=options.document)[3]
+    )
     quality = _DEFAULT_QUALITY if options.quality is None else options.quality
     return _encode(options.document, pixels, form, quality, limit, adobe=adobe, budget=options.budget)
 
@@ -1745,23 +1641,9 @@ def rewrite_images(  # noqa: PLR0913 - pymupdf's keyword arguments, and pyropdf'
     return _core.read_operation(document._core(), run)  # noqa: SLF001
 
 
-def _encoded_image_size(data: bytes) -> tuple[int, int] | None:
+def _encoded_image_size(data: bytes, *, document: Document | None = None) -> tuple[int, int] | None:
     """Return ``(width, height)`` from JPEG, JPEG 2000, or PNG headers without decoding pixels."""
-    if data.startswith(b"\xff\xd8\xff"):
-        width, height, _components, _adobe = _jpeg_frame(data)
-        return width, height
-    if data.startswith((_JP2_SIGNATURE, _J2K_SIGNATURE)):
-        return _jpx_size(data)
-    if data.startswith(_PNG_SIGNATURE):
-        if len(data) < _MIN_PNG_IHDR_BYTES or data[12:16] != b"IHDR":
-            msg = "the PNG data has no IHDR header"
-            raise ValueError(msg)
-        width, height = struct.unpack(">II", data[16:24])
-        if width <= 0 or height <= 0:
-            msg = "the PNG image header has non-positive dimensions"
-            raise ValueError(msg)
-        return width, height
-    return None
+    return _core.encoded_image_size(data, None if document is None else document._core())  # noqa: SLF001
 
 
 def _natural_tokens(text: str) -> tuple[tuple[int, int, str, int, str] | tuple[int, str, str], ...]:
