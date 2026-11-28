@@ -24,11 +24,18 @@ use pyropdf_store::budget::{Budget, BudgetVec, LimitCode};
 use pyropdf_store::value::{Bytes, Value};
 use pyropdf_store::{Error, Result};
 
+pub mod clean;
 mod encode;
 mod page;
+pub mod sanitize;
+mod serialize;
 pub mod shading;
 #[cfg(test)]
 mod tests;
+pub mod transparency;
+mod walk;
+#[cfg(test)]
+mod walker_tests;
 
 pub use encode::{ContentItem, serialize_operations};
 pub use page::{PageContent, Part};

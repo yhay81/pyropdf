@@ -388,3 +388,46 @@ def test_the_forms_that_hidden_text_removal_visits_are_bounded(tmp_path: Path, m
     with pytest.raises(pyropdf.LimitError) as error:
         doc.sanitize(tmp_path / "out.pdf", **_only("hidden_text"))
     assert error.value.code == "sanitize_forms"
+
+
+def test_sanitize_refusal_rolls_back_prior_edits_on_cyclic_forms_and_oversized_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _forms(
+        b"/FA Do",
+        {
+            "FA": b"/FB Do BT /F1 12 Tf (Vis) Tj 3 Tr (Hidden) Tj ET",
+            "FB": b"/FA Do BT /F1 12 Tf 3 Tr (HiddenB) Tj ET",
+        },
+        {"FA": ("FB",), "FB": ("FA",)},
+    )
+    doc.metadata = {"title": "KeepOnRollback"}
+    before_bytes = doc.to_bytes()
+    before_steps = doc.history.steps
+    out_path = tmp_path / "should_not_exist.pdf"
+
+    monkeypatch.setattr(_sanitize, "_MAX_FORMS", 1)
+    with pytest.raises(pyropdf.LimitError) as caught:
+        doc.sanitize(out_path, metadata=True, hidden_text=True)
+    assert caught.value.code == "sanitize_forms"
+    assert not out_path.exists()
+    assert doc.metadata.get("title") == "KeepOnRollback"
+    assert doc.history.steps == before_steps
+    assert doc.to_bytes() == before_bytes
+    monkeypatch.undo()
+
+    # Verify memory-budget refusal during hidden_text inside an outer transaction
+    # preserves earlier outer transaction writes while rolling back sanitize writes.
+    large_content = b"BT /F1 12 Tf 3 Tr (Secret) Tj ET\n" + (b"q 1 0 0 1 0 0 cm Q\n" * 600)
+    limited_doc = pyropdf.open(
+        _forms(large_content, {"FA": b"BT /F1 12 Tf 3 Tr (Hidden) Tj ET"}, {}).to_bytes(),
+        limits=pyropdf.DocumentLimits(max_memory_size=4096),
+    )
+    limited_doc.metadata = {"title": "BeforeTx"}
+    with limited_doc.transaction("outer"):
+        limited_doc.metadata = {"title": "InsideOuterTx"}
+        with pytest.raises(pyropdf.LimitError) as caught_mem:
+            limited_doc.sanitize(out_path, metadata=True, hidden_text=True)
+        assert caught_mem.value.code == "memory_size"
+        assert limited_doc.metadata.get("title") == "InsideOuterTx"
+    assert not out_path.exists()

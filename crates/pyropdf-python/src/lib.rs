@@ -17,6 +17,7 @@ mod cancel;
 mod changes;
 mod check;
 mod content;
+mod content_walk;
 mod document;
 mod errors;
 mod fax;
@@ -73,6 +74,10 @@ mod _core {
     #[pymodule_export]
     use super::content::{
         decode_inline_image, page_operations, parse_operations, serialize_operations,
+    };
+    #[pymodule_export]
+    use super::content_walk::{
+        clean_document, clean_page, page_uses_transparency, sanitize_document,
     };
     #[pymodule_export]
     use super::document::{

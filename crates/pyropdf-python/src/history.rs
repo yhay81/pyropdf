@@ -484,6 +484,17 @@ impl _Document {
         py: Python<'_>,
         write: impl FnOnce(&mut Transaction, &Budget) -> PyResult<T>,
     ) -> PyResult<T> {
+        self.edit_named(py, "", write)
+    }
+
+    /// Runs `write` in this thread's open transaction, or in a transaction
+    /// of its own that commits with step name `step_name`.
+    pub(crate) fn edit_named<T>(
+        &self,
+        py: Python<'_>,
+        step_name: &str,
+        write: impl FnOnce(&mut Transaction, &Budget) -> PyResult<T>,
+    ) -> PyResult<T> {
         self.document()?;
         {
             let mut open = lock(&self.history.open);
@@ -499,7 +510,7 @@ impl _Document {
         let _write = py.detach(|| self.history.write_lock());
         let (store, mut transaction) = self.on_current(py, Document::begin)?;
         let value = write(&mut transaction, &budget)?;
-        self.commit(py, &store, transaction, String::new(), &budget)?;
+        self.commit(py, &store, transaction, step_name.to_owned(), &budget)?;
         Ok(value)
     }
 
