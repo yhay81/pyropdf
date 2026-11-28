@@ -88,9 +88,9 @@ mod _core {
     #[pymodule_export]
     use super::fonts::{
         _Font, _FontFile, layout_rich_text, layout_text_fallback, mark_font_subset,
-        parse_tounicode, set_fallback_faces, shape_text_fallback, subset_font_program,
-        type0_decode, type0_encode, type0_inspect, type3_codes, type3_draw, type3_inspect,
-        used_glyphs,
+        parse_tounicode, set_fallback_faces, shape_text_fallback, simple_inspect,
+        subset_font_program, type0_decode, type0_encode, type0_inspect, type3_codes, type3_draw,
+        type3_inspect, used_glyphs,
     };
     #[pymodule_export]
     use super::forms::{

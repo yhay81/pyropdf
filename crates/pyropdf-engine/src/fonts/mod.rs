@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+mod agl;
 pub mod bitmap;
 mod cff;
 pub mod codec;

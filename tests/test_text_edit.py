@@ -1130,3 +1130,157 @@ def test_malformed_double_quote_operator_arity() -> None:
     page = doc.pages[0]
     assert page.replace_text("PDF", "World") == 1
     assert "Hello World" in page.text()
+
+
+def test_simple_font_inspect_is_readonly_and_avoids_page_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Probing simple fonts must not invoke Page.chars() or open a write transaction (#1294)."""
+    doc = pyropdf.open(
+        build_raw_pdf(
+            {
+                1: "<< /Type /Catalog /Pages 2 0 R >>",
+                2: "<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 360 140] "
+                "/Resources << /Font << /F1 3 0 R >> >> >>",
+                3: HELVETICA,
+                4: "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+                5: stream("BT /F1 18 Tf 20 60 Td (Hello PDF) Tj ET"),
+            }
+        )
+    )
+    page = doc.pages[0]
+
+    def fail_chars(*_args: object, **_kwargs: object) -> object:
+        msg = "Page.chars() must not be called during simple-font probing"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(pyropdf.Page, "chars", fail_chars)
+    orig_tx = pyropdf.Document.transaction
+    tx_calls = 0
+
+    def counting_tx(self: pyropdf.Document, name: str = "") -> object:
+        nonlocal tx_calls
+        tx_calls += 1
+        return orig_tx(self, name)
+
+    monkeypatch.setattr(pyropdf.Document, "transaction", counting_tx)
+
+    # Non-matching replacement must not open any transaction at all.
+    assert page.replace_text("ABSENT", "World") == 0
+    assert tx_calls == 0
+
+    # Matching replacement only opens the write transactions (never a probe transaction).
+    assert page.replace_text("PDF", "World") == 1
+    assert tx_calls == 2
+    monkeypatch.undo()
+    assert "Hello World" in page.text()
+
+
+def test_simple_font_encodings_agl_differences_tounicode_and_truetype() -> None:
+    """Simple-font replace_text handles MacRoman, AGL /Differences, /ToUnicode, and TrueType without /Widths."""
+    # 1. MacRomanEncoding + /Differences with AGL compound glyph name + /ToUnicode override.
+    tu = (
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+        "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+        "1 beginbfchar\n<01> <00660069>\nendbfchar\n"
+        "endcmap\nend\nend\n"
+    )
+    font_mac = (
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+        "/Encoding << /BaseEncoding /MacRomanEncoding /Differences [2 /Lslash 3 /Euro 4 /zacute] >> "
+        "/ToUnicode 6 0 R >>"
+    )
+    doc_mac = pyropdf.open(
+        build_raw_pdf(
+            {
+                1: "<< /Type /Catalog /Pages 2 0 R >>",
+                2: "<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 360 120] "
+                "/Resources << /Font << /F1 3 0 R >> >> >>",
+                3: font_mac,
+                4: "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+                5: stream("BT /F1 20 Tf 20 60 Td <016E642080207461696C> Tj ET"),
+                6: stream(tu),
+            }
+        )
+    )
+    p_mac = doc_mac.pages[0]
+    assert p_mac.text().strip() == "find Ä tail"
+    before_tail = next(box for ch, box in _char_boxes(p_mac) if ch == "t")
+    assert p_mac.replace_text("find Ä", "Łź €") == 1
+    assert "Łź € tail" in p_mac.text()
+    after_tail = next(box for ch, box in _char_boxes(p_mac) if ch == "t")
+    assert_same_box(before_tail, after_tail)
+
+    # 2. Embedded TrueType font without /Widths (uses FontFile2 hmtx advances) + WinAnsiEncoding.
+    ttf_doc = pyropdf.Document()
+    ttf_page = ttf_doc.pages.new((320, 120))
+    ttf_prog = ttf_doc.objects.add_stream(LATIN_TTF_PATH.read_bytes(), {})
+    ttf_fd = ttf_doc.objects.add(
+        {
+            "Type": Name("FontDescriptor"),
+            "FontName": Name("VariableLatin"),
+            "Flags": 32,
+            "FontBBox": [0, -200, 1000, 900],
+            "ItalicAngle": 0,
+            "Ascent": 800,
+            "Descent": -200,
+            "CapHeight": 700,
+            "StemV": 80,
+            "FontFile2": ttf_doc.objects[ttf_prog],
+        }
+    )
+    ttf_font = ttf_doc.objects.add(
+        {
+            "Type": Name("Font"),
+            "Subtype": Name("TrueType"),
+            "BaseFont": Name("VariableLatin"),
+            "Encoding": Name("WinAnsiEncoding"),
+            "FontDescriptor": ttf_doc.objects[ttf_fd],
+        }
+    )
+    ttf_page.obj["Resources"] = {"Font": {"F1": ttf_doc.objects[ttf_font]}}
+    ttf_page.operations = Operations(
+        [
+            Operation("BT"),
+            Operation("Tf", (Name("F1"), 20)),
+            Operation("Td", (20, 60)),
+            Operation("Tj", (String(b"AVA tail"),)),
+            Operation("ET"),
+        ]
+    )
+    before_ttf_tail = next(box for ch, box in _char_boxes(ttf_page) if ch == "t")
+    assert ttf_page.replace_text("AVA", "VV") == 1
+    assert "VV tail" in ttf_page.text()
+    after_ttf_tail = next(box for ch, box in _char_boxes(ttf_page) if ch == "t")
+    assert_same_box(before_ttf_tail, after_ttf_tail)
+
+    # 3. Type 3 font without /ToUnicode (uses /Encoding + AGL fallback).
+    t3_doc = pyropdf.Document()
+    t3_page = t3_doc.pages.new((300, 120))
+    proc_a = t3_doc.objects[t3_doc.objects.add_stream(b"30 0 d0 2 0 20 30 re f", {})]
+    proc_b = t3_doc.objects[t3_doc.objects.add_stream(b"35 0 d0 2 0 25 30 re f", {})]
+    t3_font = t3_doc.objects[
+        t3_doc.objects.add(
+            {
+                "Type": Name("Font"),
+                "Subtype": Name("Type3"),
+                "FontBBox": [0, 0, 50, 40],
+                "FontMatrix": [0.02, 0, 0, 0.02, 0, 0],
+                "CharProcs": {"A": proc_a, "B": proc_b},
+                "Encoding": {"Type": Name("Encoding"), "Differences": [65, Name("A"), Name("B")]},
+                "FirstChar": 65,
+                "LastChar": 66,
+                "Widths": [30, 35],
+            }
+        )
+    ]
+    t3_page.obj["Resources"] = {"Font": {"T3": t3_font}}
+    t3_page.operations = Operations(
+        [
+            Operation("BT"),
+            Operation("Tf", (Name("T3"), 20)),
+            Operation("Td", (20, 60)),
+            Operation("Tj", (String(b"AB"),)),
+            Operation("ET"),
+        ]
+    )
+    assert t3_page.replace_text("A", "B") == 1
+    assert t3_page.text().strip() == "BB"

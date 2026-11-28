@@ -3,8 +3,8 @@
 ``page.replace_text(old, new, *, count=None, fallback=None)`` finds ``old`` in
 the text-showing operations (``Tj``, ``TJ``, ``'``, and ``"``) and
 ``/ActualText`` marked-content spans of the page and of the Form XObjects that
-it draws. It decodes simple and Type 3 fonts through hayro and Type 0
-(composite / CID) fonts through :mod:`pyropdf._core`'s CMap codec, encodes
+it draws. It decodes simple, Type 3, and Type 0 (composite / CID) fonts through
+:mod:`pyropdf._core`'s font codec, encodes
 ``new`` through the same font (extending an un-subsetted embedded face when
 possible, or switching to ``fallback`` when provided), and emits compensating
 ``TJ`` adjustments along the active writing axis (horizontal for ``WMode = 0``,
@@ -14,7 +14,6 @@ vertical for ``WMode = 1``) so following text keeps its display position
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -43,13 +42,6 @@ if TYPE_CHECKING:
 _MAX_FORM_DEPTH = 16
 #: Drawings of Form XObjects that one replacement reads.
 _MAX_FORMS = 4096
-#: Fonts that one discarded transaction shows every code of.
-_PROBE_FONTS = 256
-#: The size that the probe shows each code at, so that an advance in
-#: display space is in thousandths of text space (ISO 32000-2 9.2.4).
-_PROBE_SIZE = 1000
-#: The space between two probed codes, beyond any glyph's advance.
-_PROBE_STEP = 2000
 #: The font subtypes whose codes are one byte each (ISO 32000-2 9.6).
 _SIMPLE = frozenset({"Type1", "MMType1", "TrueType", "Type3"})
 #: The operators that show text.
@@ -68,10 +60,6 @@ _MAX_LIGATURE = 8
 _MAX_PARENT_TREE_NODES = 4096
 #: Maximum nesting depth when converting named ``/Properties`` into inline operands (F6).
 _MAX_OPERAND_DEPTH = 64
-
-
-class _Rollback(Exception):  # noqa: N818 - control flow, never raised to a caller.
-    """Ends the transaction that shows every code of the simple fonts."""
 
 
 @dataclass(slots=True)
@@ -283,10 +271,7 @@ class _Editor:
             return root
 
         self.root = _core.read_operation(core, collect)
-        simple_fonts = [font for font in self.fonts.values() if font.kind in ("simple", "type3")]
-        if simple_fonts:
-            self._probe(simple_fonts)
-        _core.read_operation(core, self._inspect_non_simple)
+        _core.read_operation(core, self._inspect_fonts)
         edited = _core.read_operation(core, lambda budget: self._edit(self.root, _State(), budget))
         if edited is not None:
             self.operations, self.drawn, self.root_added_fonts, self.root_added_properties = edited
@@ -337,12 +322,14 @@ class _Editor:
                 scope.forms[index] = child
                 self._collect(child, budget)
 
-    def _inspect_non_simple(self, budget: _core._OperationBudget) -> None:
-        """Inspect Type 3 metrics/drawability and batch-decode Type 0 strings in Rust."""
+    def _inspect_fonts(self, budget: _core._OperationBudget) -> None:
+        """Inspect simple, Type 3, and Type 0 fonts directly in Rust without mutating the document."""
         core = self.page.document._core()  # noqa: SLF001
         for font in self.fonts.values():
             budget.poll()
-            if font.kind == "type3":
+            if font.kind == "simple":
+                self._inspect_simple(core, font, budget)
+            elif font.kind == "type3":
                 self._inspect_type3(core, font, budget)
             elif font.kind == "type0":
                 info = _core.type0_inspect(core, font.dictionary._root, list(font.dictionary._path), operation=budget)  # noqa: SLF001
@@ -369,6 +356,18 @@ class _Editor:
             font.vertical, batches = result
             for raw, items in zip(unique, batches, strict=True):
                 font.decoded[raw] = [_Glyph(code, text, adv) for code, text, adv in items]
+
+    def _inspect_simple(self, core: _core._Document, font: _Font, budget: _core._OperationBudget) -> None:
+        info = _core.simple_inspect(core, font.dictionary._root, list(font.dictionary._path), operation=budget)  # noqa: SLF001
+        if info is None:
+            font.kind = "other"
+            return
+        advances, texts = info
+        for code, advance in enumerate(advances):
+            if advance != 0.0:
+                font.advances[code] = advance
+        for code, text in texts:
+            font.texts[code] = text
 
     def _inspect_type3(self, core: _core._Document, font: _Font, budget: _core._OperationBudget) -> None:
         info = _core.type3_inspect(core, font.dictionary._root, list(font.dictionary._path), operation=budget)  # noqa: SLF001
@@ -439,11 +438,6 @@ class _Editor:
             font = _Font(dictionary, kind, base_font=str(base) if isinstance(base, Name) else None)
             self.fonts[key] = font
         return font
-
-    def _probe(self, fonts: list[_Font]) -> None:
-        """Read text and advances of every code of simple / Type 3 fonts via hayro."""
-        for start in range(0, len(fonts), _PROBE_FONTS):
-            _probe(self.page, fonts[start : start + _PROBE_FONTS])
 
     def _edit(
         self, scope: _Scope, state: _State, budget: _core._OperationBudget
@@ -1686,41 +1680,6 @@ def _raw_strings(operation: Operation) -> list[bytes]:
     if not operands or not isinstance(operands[-1], bytes):
         return []
     return [bytes(operands[-1])]
-
-
-def _probe(page: Page, fonts: list[_Font]) -> None:
-    """Show every byte code of ``fonts`` on ``page`` in a discarded transaction, and read chars."""
-    operations = [Operation("BT")]
-    codes: dict[int, tuple[_Font, int]] = {}
-    for number, font in enumerate(fonts):
-        operations.append(Operation("Tf", (Name(f"P{number}"), _PROBE_SIZE)))
-        for code in range(256):
-            x = code % 16 * _PROBE_STEP
-            y = (number * 16 + code // 16) * _PROBE_STEP
-            operations.append(Operation("Tm", (1, 0, 0, 1, x, y)))
-            codes[len(operations)] = (font, code)
-            operations.append(Operation("Tj", (String(bytes([code])),)))
-    operations.append(Operation("ET"))
-    document = page.document
-    chars = []
-    probe_box = [0, 0, 16 * _PROBE_STEP, (len(fonts) * 16 + 1) * _PROBE_STEP]
-    with contextlib.suppress(_Rollback), document.transaction():
-        page.obj["Resources"] = {"Font": {f"P{number}": font.dictionary for number, font in enumerate(fonts)}}
-        if "UserUnit" in page.obj:
-            del page.obj["UserUnit"]
-        page.obj["Rotate"] = 0
-        page.obj["MediaBox"] = probe_box
-        page.obj["CropBox"] = probe_box
-        page.operations = operations
-        chars = list(page.chars(clipped=True, unmapped="replacement", max_glyphs=None))
-        raise _Rollback
-    for char in chars:
-        shown = codes.get(char.operation) if char.operation is not None else None
-        if shown is None or char.is_synthetic:
-            continue
-        font, code = shown
-        font.texts[code] = font.texts.get(code, "") + char.text
-        font.advances[code] = char.bbox.x1 - char.bbox.x0
 
 
 def _tokens(operation: Operation, font: _Font | None) -> list[_Glyph | _Kern] | None:

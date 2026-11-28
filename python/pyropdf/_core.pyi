@@ -699,6 +699,14 @@ def type3_inspect(
     *,
     operation: _OperationBudget | None = None,
 ) -> tuple[list[float], list[bool], list[tuple[int, str]]] | None: ...
+def simple_inspect(
+    document: _Document,
+    root: tuple[int, int] | None,
+    path: Sequence[int | bytes],
+    /,
+    *,
+    operation: _OperationBudget | None = None,
+) -> tuple[list[float], list[tuple[int, str]]] | None: ...
 def parse_tounicode(
     data: bytes,
     glyph_count: int,

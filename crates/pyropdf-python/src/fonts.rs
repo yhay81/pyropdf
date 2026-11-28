@@ -2447,6 +2447,38 @@ pub fn type3_inspect(
     })?
 }
 
+/// Inspects a simple font handle (`Type1`, `MMType1`, `TrueType`), returning
+/// `(advances, texts)` for byte codes `0..256`.
+type InspectedSimple = (Vec<f64>, Vec<(u8, String)>);
+
+#[pyfunction(signature = (document, root, path, *, operation=None))]
+pub fn simple_inspect(
+    py: Python<'_>,
+    document: &_Document,
+    root: Root,
+    path: Vec<Step>,
+    operation: Option<PyRef<'_, OperationBudget>>,
+) -> PyResult<Option<InspectedSimple>> {
+    crate::errors::boundary(|| {
+        let budget = codec_budget(document, operation.as_deref())?;
+        let version = document.reading()?;
+        let Some(dict) = resolve_dict(&version, root, &path, &budget)? else {
+            return Ok(None);
+        };
+        let result = py
+            .detach(|| codec::inspect_simple(&version, &dict, &budget))
+            .map_err(|error| store_error(&error))?;
+        let Some(info) = result else {
+            return Ok(None);
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed 256-entry simple font advance table"
+        )]
+        Ok(Some((info.advances.to_vec(), info.texts)))
+    })?
+}
+
 /// Parses a decoded `/ToUnicode` CMap stream into `(code, text)` pairs for
 /// codes below `glyph_count`, bounded by `document`'s budget when provided.
 #[pyfunction(signature = (data, glyph_count, document = None))]

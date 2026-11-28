@@ -17,20 +17,26 @@ use hayro::hayro_syntax::reader::{Reader as SyntaxReader, ReaderExt};
 use hayro_font::hayro_cmap::{
     BfString, CMap, CMapName, CharacterCollection, CidFamily, WritingMode, load_embedded,
 };
+use pdf_base14_metrics::Base14Font;
 use pyropdf_store::budget::{Budget, BudgetVec, LimitCode};
 use pyropdf_store::pages::MAX_CHAIN;
 use pyropdf_store::value::{Array, Dict, Stream, Value};
 use pyropdf_store::version::Version;
 use pyropdf_store::{Error as StoreError, LimitExceeded, Result as StoreResult};
+use read_fonts::ps::type1::Type1Font;
 use skrifa::FontRef;
 use skrifa::GlyphId;
+use skrifa::MetadataProvider;
+use skrifa::Tag;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::raw::ps::Sid;
 use skrifa::raw::ps::cff::CffFontRef;
 use skrifa::raw::ps::cff::charset::Charset as CffCharset;
+use skrifa::raw::tables::cmap::{CmapSubtable, PlatformId};
 
+use super::agl;
 use super::embed::{Face, Measure};
 use super::shape::{ShapingFace, WritingDirection};
 
@@ -138,6 +144,17 @@ pub struct Type3Info {
     /// Explicit `/ToUnicode` mappings `(byte_code, unicode_text)`, when the
     /// font carries a `/ToUnicode` stream.
     pub to_unicode: Vec<(u8, String)>,
+}
+
+/// Metric and Unicode-mapping information for a simple font (`Type1`, `MMType1`, `TrueType`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimpleFontInfo {
+    /// Exact PDF advance width in thousandths of text space for every byte
+    /// code `0..256`.
+    pub advances: [f64; 256],
+    /// Decoded Unicode text `(byte_code, unicode_text)` for each mapped byte
+    /// code `0..256`.
+    pub texts: Vec<(u8, String)>,
 }
 
 /// One inclusive width range from `/W`.
@@ -2070,7 +2087,16 @@ pub fn inspect_type3(
     }
 
     // Encoding -> glyph name per byte code.
-    let code_names = resolve_simple_encoding(version, font_dict, budget)?;
+    let enc = read_simple_encoding(version, font_dict, budget)?;
+    let mut code_names: [Option<Vec<u8>>; 256] = std::array::from_fn(|_| None);
+    if let Some(base) = enc.base {
+        apply_base_encoding(base, &mut code_names);
+    }
+    for (code, diff) in enc.differences.into_iter().enumerate() {
+        if let Some(name) = diff {
+            code_names[code] = Some(name);
+        }
+    }
 
     let mut advances = [0.0_f64; 256];
     let mut drawable = [false; 256];
@@ -2091,73 +2117,25 @@ pub fn inspect_type3(
         advances[code] = raw_width * scale;
     }
 
-    // Optional `/ToUnicode` stream (only 1-byte codes 0..=255 apply to Type 3).
-    let mut to_unicode: BudgetVec<'_, (u8, String)> = BudgetVec::new(budget);
-    if let Some(val) = resolve_entry(version, font_dict, "ToUnicode", budget)?
-        && let Value::Stream(stream) = &*val
-    {
-        let data = stream.decoded(budget)?;
-        let n = data.len() as u64;
-        budget.check(LimitCode::FontInputSize, n)?;
-        budget.charge(LimitCode::InterpretationFuel, n)?;
-        let tables = parse_cmap_tables(&data, true, budget)?;
-        let mut slots: [Option<String>; 256] = std::array::from_fn(|_| None);
-        for entry in tables.to_unicode_entries {
-            budget.poll()?;
-            match entry {
-                ToUnicodeEntry::Bf(range) => {
-                    let end = range.end.min(255);
-                    if range.start > end {
-                        continue;
-                    }
-                    for code in range.start..=end {
-                        if let Some(text) = range.dst.decode_at(code - range.start)
-                            && !text.is_empty()
-                            && text != "\0"
-                        {
-                            let slot = &mut slots[code as usize];
-                            let extra = match slot {
-                                None => text.len() as u64,
-                                Some(prev) => text.len().saturating_sub(prev.len()) as u64,
-                            };
-                            if extra > 0 {
-                                budget.charge(LimitCode::MemorySize, extra)?;
-                            }
-                            *slot = Some(text);
-                        }
-                    }
-                }
-                ToUnicodeEntry::Cid(range) => {
-                    let end = range.end.min(255);
-                    if range.start > end {
-                        continue;
-                    }
-                    for code in range.start..=end {
-                        if let Some(ch) = range
-                            .cid_start
-                            .checked_add(code - range.start)
-                            .and_then(char::from_u32)
-                            && ch != '\0'
-                        {
-                            let text = ch.to_string();
-                            let slot = &mut slots[code as usize];
-                            let extra = match slot {
-                                None => text.len() as u64,
-                                Some(prev) => text.len().saturating_sub(prev.len()) as u64,
-                            };
-                            if extra > 0 {
-                                budget.charge(LimitCode::MemorySize, extra)?;
-                            }
-                            *slot = Some(text);
-                        }
-                    }
-                }
-            }
+    // Optional `/ToUnicode` stream (only 1-byte codes 0..=255 apply to Type 3),
+    // falling back to glyph-name -> Unicode via AGL for unmapped codes.
+    let mut slots = read_simple_to_unicode(version, font_dict, budget)?;
+    for (code, slot) in slots.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
         }
-        for (code, slot) in slots.into_iter().enumerate() {
-            if let Some(text) = slot {
-                to_unicode.try_push((code as u8, text))?;
-            }
+        if let Some(name_bytes) = &code_names[code]
+            && let Ok(name) = std::str::from_utf8(name_bytes)
+            && let Some(text) = agl::glyph_name_to_unicode(name, false, budget)?
+        {
+            budget.charge(LimitCode::MemorySize, text.len() as u64)?;
+            *slot = Some(text);
+        }
+    }
+    let mut to_unicode: BudgetVec<'_, (u8, String)> = BudgetVec::new(budget);
+    for (code, slot) in slots.into_iter().enumerate() {
+        if let Some(text) = slot {
+            to_unicode.try_push((code as u8, text))?;
         }
     }
 
@@ -2165,6 +2143,240 @@ pub fn inspect_type3(
         advances,
         drawable,
         to_unicode: to_unicode.into_vec(),
+    }))
+}
+
+/// Inspects a simple font dictionary (`Type1`, `MMType1`, or `TrueType`) in
+/// `version` without mutating the store, returning per-byte advance widths in
+/// thousandths of text space and decoded Unicode mappings.
+pub fn inspect_simple(
+    version: &Version,
+    font_dict: &Dict,
+    budget: &Budget,
+) -> StoreResult<Option<SimpleFontInfo>> {
+    let subtype = font_dict.get("Subtype");
+    let is_type1 = is_name(subtype, b"Type1") || is_name(subtype, b"MMType1");
+    let is_truetype = is_name(subtype, b"TrueType");
+    if !is_type1 && !is_truetype {
+        return Ok(None);
+    }
+
+    let base_font = match resolve_entry(version, font_dict, "BaseFont", budget)? {
+        Some(val) => match &*val {
+            Value::Name(name) => std::str::from_utf8(name.as_bytes()).ok().map(str::to_owned),
+            _ => None,
+        },
+        None => None,
+    };
+
+    let descriptor = match resolve_entry(version, font_dict, "FontDescriptor", budget)? {
+        Some(val) => match &*val {
+            Value::Dict(desc) => Some(desc.clone()),
+            _ => None,
+        },
+        None => None,
+    };
+    let missing_width = descriptor
+        .as_ref()
+        .and_then(|d| number_of(d.get("MissingWidth")))
+        .unwrap_or(0.0);
+    let font_flags = descriptor
+        .as_ref()
+        .and_then(|d| int_of(d.get("Flags")))
+        .and_then(|v| u32::try_from(v).ok());
+    let font_weight = descriptor
+        .as_ref()
+        .and_then(|d| int_of(d.get("FontWeight")))
+        .and_then(|v| u32::try_from(v).ok());
+    let italic_angle = descriptor
+        .as_ref()
+        .and_then(|d| number_of(d.get("ItalicAngle")));
+
+    let first_char = int_of(font_dict.get("FirstChar"));
+    let last_char = int_of(font_dict.get("LastChar"));
+    let widths_val = resolve_entry(version, font_dict, "Widths", budget)?;
+    let mut widths = [missing_width; 256];
+    let mut has_widths = false;
+    if let (Some(fc), Some(lc), Some(w_val)) = (first_char, last_char, widths_val.as_deref())
+        && let Value::Array(arr) = w_val
+        && fc >= 0
+        && lc >= fc
+    {
+        let fc = fc as usize;
+        let lc = (lc as usize).min(255);
+        has_widths = true;
+        for (i, item) in arr.iter().enumerate() {
+            let code = fc.saturating_add(i);
+            if code > lc {
+                break;
+            }
+            if let Some(w) = number_of(Some(item)) {
+                widths[code] = w;
+            }
+        }
+    }
+
+    let enc = read_simple_encoding(version, font_dict, budget)?;
+    let base_enc = enc.base;
+    let differences = enc.differences;
+
+    // Check whether an embedded font program stream is referenced.
+    let embedded_stream = if let Some(desc) = descriptor.as_ref() {
+        if is_truetype {
+            resolve_stream_entry(version, desc, "FontFile2", budget)?
+        } else {
+            match resolve_stream_entry(version, desc, "FontFile3", budget)? {
+                Some(s) => Some(s),
+                None => resolve_stream_entry(version, desc, "FontFile", budget)?,
+            }
+        }
+    } else {
+        None
+    };
+
+    let selected_std = select_standard_font_for_simple(
+        base_font.as_deref(),
+        font_flags,
+        font_weight,
+        italic_angle,
+    );
+    let fallback_std = || {
+        selected_std
+            .map(|(f, _)| f)
+            .unwrap_or_else(|| pick_fallback_standard_font(base_font.as_deref(), font_flags))
+    };
+
+    // Only decode the embedded program when we actually need its built-in
+    // encoding (`Type1`/`MMType1` without a named base encoding) or its metrics
+    // (when `/Widths` is absent).
+    let needs_embedded_data =
+        embedded_stream.is_some() && ((is_type1 && base_enc.is_none()) || !has_widths);
+    let embedded_bytes: Option<Vec<u8>> = if needs_embedded_data {
+        if let Some(stream) = embedded_stream.as_ref() {
+            let data = stream.decoded(budget)?;
+            budget.check(LimitCode::FontInputSize, data.len() as u64)?;
+            Some(data)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let parsed_embedded = embedded_bytes
+        .as_deref()
+        .and_then(parse_simple_embedded_program);
+
+    let (std_font, using_embedded) =
+        if embedded_stream.is_some() && (!needs_embedded_data || parsed_embedded.is_some()) {
+            (selected_std.map(|(f, _)| f), true)
+        } else {
+            (Some(fallback_std()), false)
+        };
+
+    let is_zapf_dingbats = std_font == Some(Base14Font::ZapfDingbats);
+    let is_symbolic_std = !using_embedded
+        && matches!(
+            std_font,
+            Some(Base14Font::Symbol | Base14Font::ZapfDingbats)
+        );
+
+    let mut code_names: [Option<Vec<u8>>; 256] = std::array::from_fn(|_| None);
+    if is_symbolic_std {
+        if let Some(sf) = std_font {
+            apply_standard_builtin_encoding(sf, &mut code_names);
+        }
+    } else if using_embedded && is_type1 {
+        if let Some(base) = base_enc {
+            apply_base_encoding(base, &mut code_names);
+        } else if let Some(prog) = parsed_embedded.as_ref() {
+            apply_embedded_type1_encoding(prog, &mut code_names);
+        } else {
+            apply_base_encoding(SimpleBaseEncoding::Standard, &mut code_names);
+        }
+    } else {
+        let effective_base = base_enc.unwrap_or(SimpleBaseEncoding::Standard);
+        apply_base_encoding(effective_base, &mut code_names);
+    }
+
+    for (code, diff) in differences.into_iter().enumerate() {
+        if let Some(name) = diff {
+            code_names[code] = Some(name);
+        }
+    }
+
+    // Unicode resolution: `/ToUnicode` takes precedence over glyph-name AGL lookup.
+    let mut slots = read_simple_to_unicode(version, font_dict, budget)?;
+    for (code, slot) in slots.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
+        }
+        if let Some(name_bytes) = &code_names[code]
+            && let Ok(name) = std::str::from_utf8(name_bytes)
+            && let Some(text) = agl::glyph_name_to_unicode(name, is_zapf_dingbats, budget)?
+        {
+            budget.charge(LimitCode::MemorySize, text.len() as u64)?;
+            *slot = Some(text);
+        }
+    }
+
+    let mut texts: BudgetVec<'_, (u8, String)> = BudgetVec::new(budget);
+    for (code, slot) in slots.into_iter().enumerate() {
+        if let Some(text) = slot {
+            texts.try_push((code as u8, text))?;
+        }
+    }
+
+    let mut advances = [0.0_f64; 256];
+    if has_widths {
+        advances = widths;
+    } else if using_embedded {
+        if is_truetype {
+            if let Some(SimpleEmbeddedProgram::Sfnt(data)) = parsed_embedded.as_ref() {
+                let is_non_symbolic = font_flags.is_some_and(|f| (f & (1 << 5)) != 0);
+                fill_sfnt_simple_advances(
+                    data,
+                    is_non_symbolic,
+                    &code_names,
+                    &mut advances,
+                    budget,
+                )?;
+            }
+        } else {
+            // Embedded Type 1 / CFF without `/Widths`: match hayro-font's Standard 14
+            // fallback if recognized, else read from the embedded program.
+            for (code, slot) in advances.iter_mut().enumerate() {
+                if code.is_multiple_of(64) {
+                    budget.poll()?;
+                }
+                let name = code_names[code]
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok());
+                let std_w = std_font
+                    .and_then(|sf| name.and_then(|n| standard_font_width(sf, n)))
+                    .map(f64::from);
+                *slot = std_w
+                    .or_else(|| {
+                        parsed_embedded
+                            .as_ref()
+                            .and_then(|prog| embedded_type1_width(prog, code as u8, name))
+                    })
+                    .unwrap_or(0.0);
+            }
+        }
+    } else if let Some(sf) = std_font {
+        for (code, slot) in advances.iter_mut().enumerate() {
+            if let Some(name_bytes) = &code_names[code]
+                && let Ok(name) = std::str::from_utf8(name_bytes)
+            {
+                *slot = standard_font_width(sf, name).map_or(0.0, f64::from);
+            }
+        }
+    }
+
+    Ok(Some(SimpleFontInfo {
+        advances,
+        texts: texts.into_vec(),
     }))
 }
 
@@ -3082,25 +3294,159 @@ fn parse_type3_d0_width(data: &[u8]) -> Option<f64> {
     None
 }
 
-/// Resolves a simple/Type 3 `/Encoding` (Name or Dict with `/BaseEncoding` and
-/// `/Differences`) to per-byte glyph names.
-fn resolve_simple_encoding(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimpleBaseEncoding {
+    Standard,
+    MacRoman,
+    WinAnsi,
+    MacExpert,
+}
+
+impl SimpleBaseEncoding {
+    fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"WinAnsiEncoding" => Some(Self::WinAnsi),
+            b"StandardEncoding" => Some(Self::Standard),
+            b"MacRomanEncoding" => Some(Self::MacRoman),
+            b"MacExpertEncoding" => Some(Self::MacExpert),
+            _ => None,
+        }
+    }
+}
+
+/// Reads `/ToUnicode` (stream or named CMap) for a 1-byte simple or Type 3 font.
+fn read_simple_to_unicode(
     version: &Version,
     font_dict: &Dict,
     budget: &Budget,
-) -> StoreResult<[Option<Vec<u8>>; 256]> {
-    let mut names: [Option<Vec<u8>>; 256] = std::array::from_fn(|_| None);
+) -> StoreResult<[Option<String>; 256]> {
+    let mut slots: [Option<String>; 256] = std::array::from_fn(|_| None);
+    let Some(val) = resolve_entry(version, font_dict, "ToUnicode", budget)? else {
+        return Ok(slots);
+    };
+    let parsed_cmap: Option<CMap>;
+    let mut fallback_entries: Vec<ToUnicodeEntry> = Vec::new();
+    match &*val {
+        Value::Stream(stream) => {
+            let data = stream.decoded(budget)?;
+            let n = data.len() as u64;
+            budget.check(LimitCode::FontInputSize, n)?;
+            budget.charge(LimitCode::InterpretationFuel, n)?;
+            parsed_cmap = CMap::parse(&data, load_embedded);
+            if parsed_cmap.is_none() {
+                fallback_entries = parse_cmap_tables(&data, true, budget)?.to_unicode_entries;
+            }
+        }
+        Value::Name(name) => {
+            parsed_cmap = load_embedded(CMapName::from_bytes(name.as_bytes()))
+                .and_then(|d| CMap::parse(d, load_embedded));
+        }
+        _ => return Ok(slots),
+    }
+
+    if let Some(cmap) = parsed_cmap {
+        for (code, slot) in slots.iter_mut().enumerate() {
+            if code.is_multiple_of(64) {
+                budget.poll()?;
+            }
+            if let Some(bf) = cmap.lookup_bf_string(code as u32) {
+                let text = bf_to_string(bf);
+                if !text.is_empty() && text != "\0" {
+                    budget.charge(LimitCode::MemorySize, text.len() as u64)?;
+                    *slot = Some(text);
+                }
+            }
+        }
+        return Ok(slots);
+    }
+
+    for entry in fallback_entries {
+        budget.poll()?;
+        match entry {
+            ToUnicodeEntry::Bf(range) => {
+                let end = range.end.min(255);
+                if range.start > end {
+                    continue;
+                }
+                for code in range.start..=end {
+                    if let Some(text) = range.dst.decode_at(code - range.start)
+                        && !text.is_empty()
+                        && text != "\0"
+                    {
+                        let slot = &mut slots[code as usize];
+                        let extra = match slot {
+                            None => text.len() as u64,
+                            Some(prev) => text.len().saturating_sub(prev.len()) as u64,
+                        };
+                        if extra > 0 {
+                            budget.charge(LimitCode::MemorySize, extra)?;
+                        }
+                        *slot = Some(text);
+                    }
+                }
+            }
+            ToUnicodeEntry::Cid(range) => {
+                let end = range.end.min(255);
+                if range.start > end {
+                    continue;
+                }
+                for code in range.start..=end {
+                    if let Some(ch) = range
+                        .cid_start
+                        .checked_add(code - range.start)
+                        .and_then(char::from_u32)
+                        && ch != '\0'
+                    {
+                        let text = ch.to_string();
+                        let slot = &mut slots[code as usize];
+                        let extra = match slot {
+                            None => text.len() as u64,
+                            Some(prev) => text.len().saturating_sub(prev.len()) as u64,
+                        };
+                        if extra > 0 {
+                            budget.charge(LimitCode::MemorySize, extra)?;
+                        }
+                        *slot = Some(text);
+                    }
+                }
+            }
+        }
+    }
+    Ok(slots)
+}
+
+struct SimpleEncoding {
+    base: Option<SimpleBaseEncoding>,
+    differences: [Option<Vec<u8>>; 256],
+}
+
+/// Resolves a simple/Type 3 `/Encoding` (Name or Dict with `/BaseEncoding` and
+/// `/Differences`) into its optional base encoding and explicit `/Differences`.
+fn read_simple_encoding(
+    version: &Version,
+    font_dict: &Dict,
+    budget: &Budget,
+) -> StoreResult<SimpleEncoding> {
+    let mut diffs_out: [Option<Vec<u8>>; 256] = std::array::from_fn(|_| None);
     let Some(enc_val) = resolve_entry(version, font_dict, "Encoding", budget)? else {
-        return Ok(names);
+        return Ok(SimpleEncoding {
+            base: None,
+            differences: diffs_out,
+        });
     };
     match &*enc_val {
-        Value::Name(base) => apply_base_encoding(base.as_bytes(), &mut names),
+        Value::Name(base) => Ok(SimpleEncoding {
+            base: SimpleBaseEncoding::from_name(base.as_bytes()),
+            differences: diffs_out,
+        }),
         Value::Dict(dict) => {
-            if let Some(base_val) = resolve_entry(version, dict, "BaseEncoding", budget)?
-                && let Value::Name(base) = &*base_val
-            {
-                apply_base_encoding(base.as_bytes(), &mut names);
-            }
+            let base_enc = match resolve_entry(version, dict, "BaseEncoding", budget)? {
+                Some(base_val) => match &*base_val {
+                    Value::Name(base) => SimpleBaseEncoding::from_name(base.as_bytes()),
+                    _ => None,
+                },
+                None => None,
+            };
             if let Some(diffs_val) = resolve_entry(version, dict, "Differences", budget)?
                 && let Value::Array(diffs) = &*diffs_val
             {
@@ -3119,7 +3465,7 @@ fn resolve_simple_encoding(
                                 reason = "at most 256 encoding slots"
                             )]
                             {
-                                names[code] = Some(n.as_bytes().to_vec());
+                                diffs_out[code] = Some(n.as_bytes().to_vec());
                             }
                             code += 1;
                         }
@@ -3127,31 +3473,492 @@ fn resolve_simple_encoding(
                     }
                 }
             }
+            Ok(SimpleEncoding {
+                base: base_enc,
+                differences: diffs_out,
+            })
         }
-        _ => {}
+        _ => Ok(SimpleEncoding {
+            base: None,
+            differences: diffs_out,
+        }),
     }
-    Ok(names)
 }
 
 /// Populates standard PDF simple base encodings (ISO 32000-2 Annex D) for
-/// Type 3 `/Encoding` lookup.
-fn apply_base_encoding(base: &[u8], names: &mut [Option<Vec<u8>>; 256]) {
-    let table: Option<&[Option<&str>; 256]> = match base {
-        b"WinAnsiEncoding" => Some(&WINANSI_NAMES),
-        b"StandardEncoding" => Some(&STANDARD_NAMES),
-        b"MacRomanEncoding" => Some(&MACROMAN_NAMES),
-        _ => None,
+/// simple and Type 3 `/Encoding` lookup.
+fn apply_base_encoding(base: SimpleBaseEncoding, names: &mut [Option<Vec<u8>>; 256]) {
+    let table: &[Option<&str>; 256] = match base {
+        SimpleBaseEncoding::WinAnsi => &WINANSI_NAMES,
+        SimpleBaseEncoding::Standard => &STANDARD_NAMES,
+        SimpleBaseEncoding::MacRoman => &agl::MACOS_ROMAN_NAMES,
+        SimpleBaseEncoding::MacExpert => &agl::MACEXPERT_NAMES,
     };
-    if let Some(table) = table {
-        for (code, name) in table.iter().enumerate() {
-            if let Some(glyph) = name {
-                #[expect(clippy::disallowed_methods, reason = "fixed 256-slot table")]
-                {
-                    names[code] = Some(glyph.as_bytes().to_vec());
-                }
+    for (code, name) in table.iter().enumerate() {
+        if let Some(glyph) = name {
+            #[expect(clippy::disallowed_methods, reason = "fixed 256-slot table")]
+            {
+                names[code] = Some(glyph.as_bytes().to_vec());
             }
         }
     }
+}
+
+fn resolve_stream_entry(
+    version: &Version,
+    dict: &Dict,
+    key: &str,
+    budget: &Budget,
+) -> StoreResult<Option<Stream>> {
+    let Some(val) = resolve_entry(version, dict, key, budget)? else {
+        return Ok(None);
+    };
+    Ok(match &*val {
+        Value::Stream(stream) => Some((**stream).clone()),
+        _ => None,
+    })
+}
+
+fn strip_subset_prefix_str(name: &str) -> &str {
+    match name.split_once('+') {
+        Some((prefix, rest)) if prefix.len() == 6 => rest,
+        _ => name,
+    }
+}
+
+fn select_standard_font_for_simple(
+    base_font: Option<&str>,
+    font_flags: Option<u32>,
+    font_weight: Option<u32>,
+    italic_angle: Option<f64>,
+) -> Option<(Base14Font, bool)> {
+    let raw = base_font?;
+    let name = strip_subset_prefix_str(raw);
+    if let Some(exact) = Base14Font::ALL
+        .into_iter()
+        .find(|f| f.pdf_base_name() == name)
+    {
+        return Some((exact, true));
+    }
+
+    let lower = name.to_ascii_lowercase();
+    let is_bold =
+        font_weight.is_some_and(|w| w >= 700) || lower.contains("bold") || lower.contains("demi");
+    let is_italic = italic_angle.is_some_and(|a| a != 0.0)
+        || lower.contains("italic")
+        || lower.contains("oblique");
+
+    enum Family {
+        Helvetica,
+        Courier,
+        Times,
+    }
+
+    let (family, exact) = if lower.contains("helvetica") {
+        (Some(Family::Helvetica), true)
+    } else if lower.contains("arial") || lower.contains("sans") {
+        (Some(Family::Helvetica), false)
+    } else if lower.contains("courier") {
+        (Some(Family::Courier), true)
+    } else if lower.contains("mono") {
+        (Some(Family::Courier), false)
+    } else if lower.contains("times") {
+        (Some(Family::Times), true)
+    } else if lower.contains("serif") {
+        (Some(Family::Times), false)
+    } else if lower.contains("zapfdingbats") || lower.contains("dingbats") {
+        return Some((Base14Font::ZapfDingbats, false));
+    } else {
+        let _ = font_flags;
+        (None, false)
+    };
+
+    let font = match (family?, is_bold, is_italic) {
+        (Family::Helvetica, false, false) => Base14Font::Helvetica,
+        (Family::Helvetica, true, false) => Base14Font::HelveticaBold,
+        (Family::Helvetica, false, true) => Base14Font::HelveticaOblique,
+        (Family::Helvetica, true, true) => Base14Font::HelveticaBoldOblique,
+        (Family::Courier, false, false) => Base14Font::Courier,
+        (Family::Courier, true, false) => Base14Font::CourierBold,
+        (Family::Courier, false, true) => Base14Font::CourierOblique,
+        (Family::Courier, true, true) => Base14Font::CourierBoldOblique,
+        (Family::Times, false, false) => Base14Font::TimesRoman,
+        (Family::Times, true, false) => Base14Font::TimesBold,
+        (Family::Times, false, true) => Base14Font::TimesItalic,
+        (Family::Times, true, true) => Base14Font::TimesBoldItalic,
+    };
+    Some((font, exact))
+}
+
+fn pick_fallback_standard_font(base_font: Option<&str>, font_flags: Option<u32>) -> Base14Font {
+    let stripped = base_font.map(strip_subset_prefix_str);
+    let is_fixed_pitch = font_flags.is_some_and(|f| (f & (1 << 0)) != 0);
+    let is_serif = font_flags.is_some_and(|f| (f & (1 << 1)) != 0);
+    let is_italic = font_flags.is_some_and(|f| (f & (1 << 6)) != 0)
+        || stripped.is_some_and(|s| s.contains("Italic"));
+    let is_bold = stripped.is_some_and(|s| s.contains("Bold"));
+
+    if is_fixed_pitch {
+        match (is_bold, is_italic) {
+            (true, true) => Base14Font::CourierBoldOblique,
+            (true, false) => Base14Font::CourierBold,
+            (false, true) => Base14Font::CourierOblique,
+            (false, false) => Base14Font::Courier,
+        }
+    } else if !is_serif {
+        match (is_bold, is_italic) {
+            (true, true) => Base14Font::HelveticaBoldOblique,
+            (true, false) => Base14Font::HelveticaBold,
+            (false, true) => Base14Font::HelveticaOblique,
+            (false, false) => Base14Font::Helvetica,
+        }
+    } else {
+        match (is_bold, is_italic) {
+            (true, true) => Base14Font::TimesBoldItalic,
+            (true, false) => Base14Font::TimesBold,
+            (false, true) => Base14Font::TimesItalic,
+            (false, false) => Base14Font::TimesRoman,
+        }
+    }
+}
+
+fn standard_font_width(font: Base14Font, mut name: &str) -> Option<f32> {
+    if name == ".notdef" {
+        return Some(250.0);
+    }
+    if name == "nbspace" {
+        name = "space";
+    } else if name == "sfthyphen" {
+        name = "hyphen";
+    }
+    match font {
+        Base14Font::Symbol | Base14Font::ZapfDingbats => font.glyph_width(name),
+        _ => font.glyph_width_by_name(name),
+    }
+}
+
+fn apply_standard_builtin_encoding(font: Base14Font, names: &mut [Option<Vec<u8>>; 256]) {
+    if matches!(font, Base14Font::Symbol | Base14Font::ZapfDingbats) {
+        for metric in font.metrics().character_metrics.iter() {
+            if let Ok(code) = usize::try_from(metric.code)
+                && code < 256
+            {
+                #[expect(clippy::disallowed_methods, reason = "fixed 256-slot table")]
+                {
+                    names[code] = Some(metric.name.as_bytes().to_vec());
+                }
+            }
+        }
+    } else {
+        apply_base_encoding(SimpleBaseEncoding::Standard, names);
+    }
+}
+
+enum SimpleEmbeddedProgram<'a> {
+    Sfnt(&'a [u8]),
+    BareCff(&'a [u8]),
+    Type1(&'a [u8]),
+}
+
+fn parse_simple_embedded_program(data: &[u8]) -> Option<SimpleEmbeddedProgram<'_>> {
+    if let Ok(font) = FontRef::new(data)
+        && font.maxp().is_ok()
+    {
+        return Some(SimpleEmbeddedProgram::Sfnt(data));
+    }
+    if CffFontRef::new_cff(data, 0, None).is_ok() {
+        return Some(SimpleEmbeddedProgram::BareCff(data));
+    }
+    if Type1Font::new(data).is_ok() {
+        return Some(SimpleEmbeddedProgram::Type1(data));
+    }
+    None
+}
+
+fn apply_embedded_type1_encoding(
+    program: &SimpleEmbeddedProgram<'_>,
+    names: &mut [Option<Vec<u8>>; 256],
+) {
+    match program {
+        SimpleEmbeddedProgram::Type1(data) => {
+            let Ok(t1) = Type1Font::new(data) else {
+                return;
+            };
+            let Some(enc) = t1.encoding() else {
+                return;
+            };
+            for (code, slot) in names.iter_mut().enumerate() {
+                if let Some(name) = enc.glyph_name(code as u8) {
+                    #[expect(clippy::disallowed_methods, reason = "fixed 256-slot table")]
+                    {
+                        *slot = Some(name.as_bytes().to_vec());
+                    }
+                }
+            }
+        }
+        SimpleEmbeddedProgram::BareCff(data) => {
+            if let Ok(cff) = CffFontRef::new_cff(data, 0, None) {
+                apply_cff_encoding(&cff, names);
+            }
+        }
+        SimpleEmbeddedProgram::Sfnt(data) => {
+            if let Ok(font) = FontRef::new(data)
+                && let Some(cff_table) = font.table_data(Tag::new(b"CFF "))
+                && let Ok(cff) = CffFontRef::new_cff(cff_table.as_bytes(), 0, None)
+            {
+                apply_cff_encoding(&cff, names);
+            }
+        }
+    }
+}
+
+fn apply_cff_encoding(cff: &CffFontRef<'_>, names: &mut [Option<Vec<u8>>; 256]) {
+    if cff.is_cid() {
+        return;
+    }
+    let (Some(enc), Some(charset)) = (cff.encoding(), cff.charset()) else {
+        return;
+    };
+    for (code, slot) in names.iter_mut().enumerate() {
+        if let Some(gid) = enc.map(code as u8)
+            && let Some(sid) = charset.string_id(gid)
+            && let Some(bytes) = cff.string(sid)
+        {
+            #[expect(clippy::disallowed_methods, reason = "fixed 256-slot table")]
+            {
+                *slot = Some(bytes.to_vec());
+            }
+        }
+    }
+}
+
+fn embedded_type1_width(
+    program: &SimpleEmbeddedProgram<'_>,
+    code: u8,
+    name: Option<&str>,
+) -> Option<f64> {
+    match program {
+        SimpleEmbeddedProgram::Type1(data) => {
+            let t1 = Type1Font::new(data).ok()?;
+            let gid = name
+                .and_then(|n| t1.glyph_names().find(|(_, gn)| *gn == n).map(|(g, _)| g))
+                .or_else(|| {
+                    t1.encoding()
+                        .and_then(|enc| enc.glyph_name(code))
+                        .and_then(|n| t1.glyph_names().find(|(_, gn)| *gn == n).map(|(g, _)| g))
+                })
+                .unwrap_or_default();
+            t1.evaluate_width(gid)
+                .ok()
+                .flatten()
+                .map(|w| f64::from(w.to_f32()))
+        }
+        SimpleEmbeddedProgram::BareCff(data) => {
+            let cff = CffFontRef::new_cff(data, 0, None).ok()?;
+            cff_glyph_width(&cff, code, name)
+        }
+        SimpleEmbeddedProgram::Sfnt(data) => {
+            let font = FontRef::new(data).ok()?;
+            if let Some(cff_table) = font.table_data(Tag::new(b"CFF "))
+                && let Ok(cff) = CffFontRef::new_cff(cff_table.as_bytes(), 0, None)
+                && let Some(w) = cff_glyph_width(&cff, code, name)
+            {
+                return Some(w);
+            }
+            let upem = font.head().ok()?.units_per_em();
+            if upem == 0 {
+                return None;
+            }
+            let gid = name
+                .and_then(|n| {
+                    let gnames = font.glyph_names();
+                    gnames.iter().find(|(_, gn)| *gn == n).map(|(g, _)| g)
+                })
+                .unwrap_or_default();
+            let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+            metrics
+                .advance_width(gid)
+                .map(|w| f64::from(w) * 1000.0 / f64::from(upem))
+        }
+    }
+}
+
+fn cff_glyph_width(cff: &CffFontRef<'_>, code: u8, name: Option<&str>) -> Option<f64> {
+    let charset = cff.charset()?;
+    let gid = name
+        .and_then(|n| {
+            charset
+                .iter()
+                .find(|&(_, sid)| cff.string(sid) == Some(n.as_bytes()))
+                .map(|(g, _)| g)
+        })
+        .or_else(|| cff.encoding().and_then(|enc| enc.map(code)))
+        .unwrap_or_default();
+    let subfont_idx = cff.subfont_index(gid)?;
+    let subfont = cff.subfont(subfont_idx, &[]).ok()?;
+    cff.evaluate_width(&subfont, gid, &[])
+        .ok()
+        .flatten()
+        .map(|w| f64::from(w.to_f32()))
+}
+
+fn fill_sfnt_simple_advances(
+    data: &[u8],
+    is_non_symbolic: bool,
+    code_names: &[Option<Vec<u8>>; 256],
+    advances: &mut [f64; 256],
+    budget: &Budget,
+) -> StoreResult<()> {
+    let Ok(font) = FontRef::new(data) else {
+        return Ok(());
+    };
+    let Ok(head) = font.head() else {
+        return Ok(());
+    };
+    let upem = head.units_per_em();
+    if upem == 0 {
+        return Ok(());
+    }
+    let scale = 1000.0 / f64::from(upem);
+    let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+    let has_cff = font.table_data(Tag::new(b"CFF ")).is_some();
+    let glyph_names = font.glyph_names();
+
+    if has_cff {
+        let mut gids = [GlyphId::NOTDEF; 256];
+        for (idx, (gid, gn)) in glyph_names.iter().enumerate() {
+            if idx.is_multiple_of(512) {
+                budget.poll()?;
+            }
+            for (code, slot) in gids.iter_mut().enumerate() {
+                if *slot == GlyphId::NOTDEF && code_names[code].as_deref() == Some(gn.as_bytes()) {
+                    *slot = gid;
+                }
+            }
+        }
+        for (code, slot) in advances.iter_mut().enumerate() {
+            *slot = metrics
+                .advance_width(gids[code])
+                .map_or(0.0, |w| f64::from(w) * scale);
+        }
+        return Ok(());
+    }
+
+    let cmap = font.cmap().ok();
+    let mut subtables: BudgetVec<'_, (PlatformId, u16, CmapSubtable<'_>)> = BudgetVec::new(budget);
+    if let Some(c) = cmap.as_ref() {
+        let offset_data = c.offset_data();
+        for rec in c.encoding_records() {
+            budget.poll()?;
+            if let Ok(sub) = rec.subtable(offset_data) {
+                subtables.try_push((rec.platform_id(), rec.encoding_id(), sub))?;
+            }
+        }
+    }
+
+    let mut resolved_gids = [None::<GlyphId>; 256];
+    let mut need_name_scan = false;
+    for (code, slot) in resolved_gids.iter_mut().enumerate() {
+        if code.is_multiple_of(64) {
+            budget.poll()?;
+        }
+        let mut gid: Option<GlyphId> = None;
+        if is_non_symbolic {
+            if let Some(name) = code_names[code]
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                let win_char = agl::agl_lookup(name)
+                    .and_then(|s| s.chars().next())
+                    .or_else(|| agl::uni_component(name).and_then(|s| s.chars().next()))
+                    .or_else(|| agl::u_component(name));
+                if let Some(ch) = win_char {
+                    for &(plat, enc, ref sub) in subtables.iter() {
+                        if plat == PlatformId::Windows
+                            && enc == 1
+                            && let Some(g) = sub.map_codepoint(u32::from(ch))
+                            && g != GlyphId::NOTDEF
+                        {
+                            gid = Some(g);
+                            break;
+                        }
+                    }
+                }
+                if gid.is_none()
+                    && let Some(mac_byte) = agl::mac_roman_inverse(name)
+                {
+                    for &(plat, enc, ref sub) in subtables.iter() {
+                        if plat == PlatformId::Macintosh
+                            && enc == 0
+                            && let Some(g) = sub.map_codepoint(u32::from(mac_byte))
+                            && g != GlyphId::NOTDEF
+                        {
+                            gid = Some(g);
+                            break;
+                        }
+                    }
+                }
+                if gid.is_none() {
+                    need_name_scan = true;
+                }
+            }
+        } else {
+            for &(plat, enc, ref sub) in subtables.iter() {
+                if plat == PlatformId::Windows && (enc == 0 || enc == 1) {
+                    for offset in [0x0000_u32, 0xF000, 0xF100, 0xF200] {
+                        if let Some(g) = sub.map_codepoint(u32::from(code as u8) + offset)
+                            && g != GlyphId::NOTDEF
+                        {
+                            gid = Some(g);
+                            break;
+                        }
+                    }
+                    if gid.is_some() {
+                        break;
+                    }
+                } else if matches!(plat, PlatformId::Macintosh | PlatformId::Unicode)
+                    && enc == 0
+                    && let Some(g) = sub.map_codepoint(u32::from(code as u8))
+                    && g != GlyphId::NOTDEF
+                {
+                    gid = Some(g);
+                    break;
+                }
+            }
+        }
+        *slot = gid;
+    }
+
+    if need_name_scan {
+        for (idx, (gid, gn)) in glyph_names.iter().enumerate() {
+            if idx.is_multiple_of(512) {
+                budget.poll()?;
+            }
+            for (code, slot) in resolved_gids.iter_mut().enumerate() {
+                if slot.is_none() && code_names[code].as_deref() == Some(gn.as_bytes()) {
+                    *slot = Some(gid);
+                }
+            }
+        }
+        for (code, slot) in resolved_gids.iter_mut().enumerate() {
+            if slot.is_none()
+                && let Some(name) = code_names[code]
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                && let Some(gid_num) = name.strip_prefix('g').and_then(|r| r.parse::<u32>().ok())
+            {
+                *slot = Some(GlyphId::new(gid_num));
+            }
+        }
+    }
+
+    for (code, slot) in advances.iter_mut().enumerate() {
+        let resolved = resolved_gids[code].unwrap_or(GlyphId::NOTDEF);
+        *slot = metrics
+            .advance_width(resolved)
+            .map_or(0.0, |w| f64::from(w) * scale);
+    }
+    Ok(())
 }
 
 /// StandardEncoding glyph names (ISO 32000-2 Annex D, Table D.2) for bytes 0..256.
@@ -3420,274 +4227,6 @@ const STANDARD_NAMES: [Option<&str>; 256] = [
     None,
     None,
     None,
-];
-
-/// MacRomanEncoding glyph names (ISO 32000-2 Annex D, Table D.2) for bytes 0..256.
-const MACROMAN_NAMES: [Option<&str>; 256] = [
-    // 0x00..0x1F
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    // 0x20..0x3F
-    Some("space"),
-    Some("exclam"),
-    Some("quotedbl"),
-    Some("numbersign"),
-    Some("dollar"),
-    Some("percent"),
-    Some("ampersand"),
-    Some("quotesingle"),
-    Some("parenleft"),
-    Some("parenright"),
-    Some("asterisk"),
-    Some("plus"),
-    Some("comma"),
-    Some("hyphen"),
-    Some("period"),
-    Some("slash"),
-    Some("zero"),
-    Some("one"),
-    Some("two"),
-    Some("three"),
-    Some("four"),
-    Some("five"),
-    Some("six"),
-    Some("seven"),
-    Some("eight"),
-    Some("nine"),
-    Some("colon"),
-    Some("semicolon"),
-    Some("less"),
-    Some("equal"),
-    Some("greater"),
-    Some("question"),
-    // 0x40..0x5F
-    Some("at"),
-    Some("A"),
-    Some("B"),
-    Some("C"),
-    Some("D"),
-    Some("E"),
-    Some("F"),
-    Some("G"),
-    Some("H"),
-    Some("I"),
-    Some("J"),
-    Some("K"),
-    Some("L"),
-    Some("M"),
-    Some("N"),
-    Some("O"),
-    Some("P"),
-    Some("Q"),
-    Some("R"),
-    Some("S"),
-    Some("T"),
-    Some("U"),
-    Some("V"),
-    Some("W"),
-    Some("X"),
-    Some("Y"),
-    Some("Z"),
-    Some("bracketleft"),
-    Some("backslash"),
-    Some("bracketright"),
-    Some("asciicircum"),
-    Some("underscore"),
-    // 0x60..0x7F
-    Some("grave"),
-    Some("a"),
-    Some("b"),
-    Some("c"),
-    Some("d"),
-    Some("e"),
-    Some("f"),
-    Some("g"),
-    Some("h"),
-    Some("i"),
-    Some("j"),
-    Some("k"),
-    Some("l"),
-    Some("m"),
-    Some("n"),
-    Some("o"),
-    Some("p"),
-    Some("q"),
-    Some("r"),
-    Some("s"),
-    Some("t"),
-    Some("u"),
-    Some("v"),
-    Some("w"),
-    Some("x"),
-    Some("y"),
-    Some("z"),
-    Some("braceleft"),
-    Some("bar"),
-    Some("braceright"),
-    Some("asciitilde"),
-    None,
-    // 0x80..0x9F
-    Some("Adieresis"),
-    Some("Aring"),
-    Some("Ccedilla"),
-    Some("Eacute"),
-    Some("Ntilde"),
-    Some("Odieresis"),
-    Some("Udieresis"),
-    Some("aacute"),
-    Some("agrave"),
-    Some("acircumflex"),
-    Some("adieresis"),
-    Some("atilde"),
-    Some("aring"),
-    Some("ccedilla"),
-    Some("eacute"),
-    Some("egrave"),
-    Some("ecircumflex"),
-    Some("edieresis"),
-    Some("iacute"),
-    Some("igrave"),
-    Some("icircumflex"),
-    Some("idieresis"),
-    Some("ntilde"),
-    Some("oacute"),
-    Some("ograve"),
-    Some("ocircumflex"),
-    Some("odieresis"),
-    Some("otilde"),
-    Some("uacute"),
-    Some("ugrave"),
-    Some("ucircumflex"),
-    Some("udieresis"),
-    // 0xA0..0xBF
-    Some("dagger"),
-    Some("degree"),
-    Some("cent"),
-    Some("sterling"),
-    Some("section"),
-    Some("bullet"),
-    Some("paragraph"),
-    Some("germandbls"),
-    Some("registered"),
-    Some("copyright"),
-    Some("trademark"),
-    Some("acute"),
-    Some("dieresis"),
-    None,
-    Some("AE"),
-    Some("Oslash"),
-    None,
-    Some("plusminus"),
-    None,
-    None,
-    Some("yen"),
-    Some("mu"),
-    None,
-    None,
-    None,
-    None,
-    None,
-    Some("ordfeminine"),
-    Some("ordmasculine"),
-    None,
-    Some("ae"),
-    Some("oslash"),
-    // 0xC0..0xDF
-    Some("questiondown"),
-    Some("exclamdown"),
-    Some("logicalnot"),
-    None,
-    Some("florin"),
-    None,
-    None,
-    Some("guillemotleft"),
-    Some("guillemotright"),
-    Some("ellipsis"),
-    Some("space"),
-    Some("Agrave"),
-    Some("Atilde"),
-    Some("Otilde"),
-    Some("OE"),
-    Some("oe"),
-    Some("endash"),
-    Some("emdash"),
-    Some("quotedblleft"),
-    Some("quotedblright"),
-    Some("quoteleft"),
-    Some("quoteright"),
-    Some("divide"),
-    None,
-    Some("ydieresis"),
-    Some("Ydieresis"),
-    Some("fraction"),
-    Some("currency"),
-    Some("guilsinglleft"),
-    Some("guilsinglright"),
-    Some("fi"),
-    Some("fl"),
-    // 0xE0..0xFF
-    Some("daggerdbl"),
-    Some("periodcentered"),
-    Some("quotesinglbase"),
-    Some("quotedblbase"),
-    Some("perthousand"),
-    Some("Acircumflex"),
-    Some("Ecircumflex"),
-    Some("Aacute"),
-    Some("Edieresis"),
-    Some("Egrave"),
-    Some("Iacute"),
-    Some("Icircumflex"),
-    Some("Idieresis"),
-    Some("Igrave"),
-    Some("Oacute"),
-    Some("Ocircumflex"),
-    None,
-    Some("Ograve"),
-    Some("Uacute"),
-    Some("Ucircumflex"),
-    Some("Ugrave"),
-    Some("dotlessi"),
-    Some("circumflex"),
-    Some("tilde"),
-    Some("macron"),
-    Some("breve"),
-    Some("dotaccent"),
-    Some("ring"),
-    Some("cedilla"),
-    Some("hungarumlaut"),
-    Some("ogonek"),
-    Some("caron"),
 ];
 
 /// WinAnsiEncoding glyph names (ISO 32000-2 Annex D) for bytes 0..256.
@@ -4735,10 +5274,10 @@ mod tests {
         }
         assert_eq!(STANDARD_NAMES[0x27], Some("quoteright"));
         assert_eq!(STANDARD_NAMES[0x60], Some("quoteleft"));
-        assert_eq!(MACROMAN_NAMES[0x80], Some("Adieresis"));
-        assert_eq!(MACROMAN_NAMES[0x8E], Some("eacute"));
-        assert_eq!(MACROMAN_NAMES[0xA9], Some("copyright"));
-        assert_eq!(MACROMAN_NAMES[0xFF], Some("caron"));
+        assert_eq!(agl::MACOS_ROMAN_NAMES[0x80], Some("Adieresis"));
+        assert_eq!(agl::MACOS_ROMAN_NAMES[0x8E], Some("eacute"));
+        assert_eq!(agl::MACOS_ROMAN_NAMES[0xA9], Some("copyright"));
+        assert_eq!(agl::MACOS_ROMAN_NAMES[0xFF], Some("caron"));
 
         let doc = empty_doc();
         let budget = Budget::default();
@@ -5051,5 +5590,361 @@ end
                 .code(),
             LimitCode::InterpretationFuel
         );
+    }
+
+    #[test]
+    fn inspect_simple_standard14_encodings_differences_and_missing_widths() {
+        let doc = empty_doc();
+        let budget = Budget::default();
+        let mut tx = doc.begin();
+
+        // 1. Standard 14 Helvetica without /Widths (StandardEncoding default)
+        let mut helv = Dict::new();
+        helv.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        helv.insert(Name::from("Subtype"), Value::Name(Name::from("Type1")));
+        helv.insert(Name::from("BaseFont"), Value::Name(Name::from("Helvetica")));
+        let helv_num = add_obj(&mut tx, &Value::Dict(helv), &budget);
+
+        // 2. Helvetica with WinAnsiEncoding + /Differences including AGL ligature & /.notdef
+        let mut diffs = Array::new();
+        diffs.push(Value::Integer(1));
+        diffs.push(Value::Name(Name::from("Euro")));
+        diffs.push(Value::Name(Name::from("f_i")));
+        diffs.push(Value::Name(Name::from("uni20AC0308")));
+        diffs.push(Value::Integer(65));
+        diffs.push(Value::Name(Name::from(".notdef")));
+        let mut enc = Dict::new();
+        enc.insert(Name::from("Type"), Value::Name(Name::from("Encoding")));
+        enc.insert(
+            Name::from("BaseEncoding"),
+            Value::Name(Name::from("WinAnsiEncoding")),
+        );
+        enc.insert(Name::from("Differences"), Value::Array(diffs));
+        let mut custom_helv = Dict::new();
+        custom_helv.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        custom_helv.insert(Name::from("Subtype"), Value::Name(Name::from("Type1")));
+        custom_helv.insert(Name::from("BaseFont"), Value::Name(Name::from("Helvetica")));
+        custom_helv.insert(Name::from("Encoding"), Value::Dict(enc));
+        let custom_num = add_obj(&mut tx, &Value::Dict(custom_helv), &budget);
+
+        // 3. Symbol & ZapfDingbats (built-in encoding wins over /Encoding, unless /Differences)
+        let mut sym = Dict::new();
+        sym.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        sym.insert(Name::from("Subtype"), Value::Name(Name::from("Type1")));
+        sym.insert(Name::from("BaseFont"), Value::Name(Name::from("Symbol")));
+        sym.insert(
+            Name::from("Encoding"),
+            Value::Name(Name::from("WinAnsiEncoding")),
+        );
+        let sym_num = add_obj(&mut tx, &Value::Dict(sym), &budget);
+
+        let mut zd = Dict::new();
+        zd.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        zd.insert(Name::from("Subtype"), Value::Name(Name::from("Type1")));
+        zd.insert(
+            Name::from("BaseFont"),
+            Value::Name(Name::from("ZapfDingbats")),
+        );
+        let zd_num = add_obj(&mut tx, &Value::Dict(zd), &budget);
+
+        // 4. MacRomanEncoding & MacExpertEncoding
+        let mut mac_r = Dict::new();
+        mac_r.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        mac_r.insert(Name::from("Subtype"), Value::Name(Name::from("Type1")));
+        mac_r.insert(Name::from("BaseFont"), Value::Name(Name::from("Courier")));
+        mac_r.insert(
+            Name::from("Encoding"),
+            Value::Name(Name::from("MacRomanEncoding")),
+        );
+        let mac_r_num = add_obj(&mut tx, &Value::Dict(mac_r), &budget);
+
+        let mut mac_e = Dict::new();
+        mac_e.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        mac_e.insert(Name::from("Subtype"), Value::Name(Name::from("Type1")));
+        mac_e.insert(Name::from("BaseFont"), Value::Name(Name::from("Helvetica")));
+        mac_e.insert(
+            Name::from("Encoding"),
+            Value::Name(Name::from("MacExpertEncoding")),
+        );
+        let mac_e_num = add_obj(&mut tx, &Value::Dict(mac_e), &budget);
+
+        tx.commit(&budget).unwrap();
+        let version = doc.current();
+
+        let get_dict = |num: u32| -> Dict {
+            let obj = version.get(num, &budget).unwrap().unwrap();
+            let Value::Dict(d) = &**obj.value() else {
+                panic!("expected dict");
+            };
+            d.clone()
+        };
+
+        let helv_info = inspect_simple(&version, &get_dict(helv_num), &budget)
+            .unwrap()
+            .unwrap();
+        let helv_texts: BTreeMap<u8, String> = helv_info.texts.into_iter().collect();
+        assert_eq!(helv_texts.get(&b'A').map(String::as_str), Some("A"));
+        assert_eq!(helv_texts.get(&0xA1).map(String::as_str), Some("¡"));
+        assert!(!helv_texts.contains_key(&0));
+        assert_eq!(helv_texts.get(&0xE9).map(String::as_str), Some("Ø"));
+        assert!(!helv_texts.contains_key(&0xFF));
+        assert_eq!(helv_info.advances[b'A' as usize], 667.0);
+        assert_eq!(helv_info.advances[b' ' as usize], 278.0);
+        assert_eq!(helv_info.advances[0], 0.0);
+
+        // 5. Partial /Widths with /FontDescriptor /MissingWidth
+        let mut mw_tx = doc.begin();
+        let mut mw_desc = Dict::new();
+        mw_desc.insert(
+            Name::from("Type"),
+            Value::Name(Name::from("FontDescriptor")),
+        );
+        mw_desc.insert(Name::from("FontName"), Value::Name(Name::from("Helvetica")));
+        mw_desc.insert(Name::from("Flags"), Value::Integer(32));
+        mw_desc.insert(Name::from("MissingWidth"), Value::Integer(250));
+        let mw_desc_num = add_obj(&mut mw_tx, &Value::Dict(mw_desc), &budget);
+        let mut mw_widths = Array::new();
+        mw_widths.push(Value::Integer(700));
+        let mut mw_font = Dict::new();
+        mw_font.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        mw_font.insert(Name::from("Subtype"), Value::Name(Name::from("Type1")));
+        mw_font.insert(Name::from("BaseFont"), Value::Name(Name::from("Helvetica")));
+        mw_font.insert(Name::from("FirstChar"), Value::Integer(65));
+        mw_font.insert(Name::from("LastChar"), Value::Integer(65));
+        mw_font.insert(Name::from("Widths"), Value::Array(mw_widths));
+        mw_font.insert(
+            Name::from("FontDescriptor"),
+            Value::Reference(Reference::new(mw_desc_num, 0)),
+        );
+        let mw_num = add_obj(&mut mw_tx, &Value::Dict(mw_font), &budget);
+        mw_tx.commit(&budget).unwrap();
+        let mw_version = doc.current();
+        let mw_obj = mw_version.get(mw_num, &budget).unwrap().unwrap();
+        let Value::Dict(mw_dict) = &**mw_obj.value() else {
+            panic!("expected dict");
+        };
+        let mw_info = inspect_simple(&mw_version, mw_dict, &budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mw_info.advances[65], 700.0);
+        assert_eq!(mw_info.advances[0], 250.0);
+        assert_eq!(mw_info.advances[66], 250.0);
+
+        let custom_info = inspect_simple(&version, &get_dict(custom_num), &budget)
+            .unwrap()
+            .unwrap();
+        let custom_texts: BTreeMap<u8, String> = custom_info.texts.into_iter().collect();
+        assert_eq!(custom_texts.get(&1).map(String::as_str), Some("€"));
+        assert_eq!(custom_texts.get(&2).map(String::as_str), Some("fi"));
+        assert_eq!(custom_texts.get(&3).map(String::as_str), Some("€\u{0308}"));
+        assert!(!custom_texts.contains_key(&65));
+        assert_eq!(custom_texts.get(&0xE9).map(String::as_str), Some("é"));
+        assert_eq!(custom_info.advances[1], 556.0);
+
+        let sym_info = inspect_simple(&version, &get_dict(sym_num), &budget)
+            .unwrap()
+            .unwrap();
+        let sym_texts: BTreeMap<u8, String> = sym_info.texts.into_iter().collect();
+        assert_eq!(sym_texts.get(&b'A').map(String::as_str), Some("Α"));
+        assert!(sym_info.advances[b'A' as usize] > 0.0);
+
+        let zd_info = inspect_simple(&version, &get_dict(zd_num), &budget)
+            .unwrap()
+            .unwrap();
+        let zd_texts: BTreeMap<u8, String> = zd_info.texts.into_iter().collect();
+        assert_eq!(zd_texts.get(&b'!').map(String::as_str), Some("✁"));
+
+        let mac_r_info = inspect_simple(&version, &get_dict(mac_r_num), &budget)
+            .unwrap()
+            .unwrap();
+        let mac_r_texts: BTreeMap<u8, String> = mac_r_info.texts.into_iter().collect();
+        assert_eq!(mac_r_texts.get(&0x80).map(String::as_str), Some("Ä"));
+        assert_eq!(mac_r_texts.get(&0xF0).map(String::as_str), Some("\u{F8FF}"));
+        assert_eq!(mac_r_info.advances[b'A' as usize], 600.0);
+
+        let mac_e_info = inspect_simple(&version, &get_dict(mac_e_num), &budget)
+            .unwrap()
+            .unwrap();
+        let mac_e_texts: BTreeMap<u8, String> = mac_e_info.texts.into_iter().collect();
+        assert_eq!(mac_e_texts.get(&0xDA).map(String::as_str), Some("¹"));
+    }
+
+    #[test]
+    fn inspect_simple_embedded_truetype_without_widths_and_with_tounicode() {
+        let ttf_bytes = include_bytes!("testdata/variable-latin.ttf");
+        let doc = empty_doc();
+        let budget = Budget::default();
+        let mut tx = doc.begin();
+
+        let prog_num = add_obj(
+            &mut tx,
+            &Value::Stream(Box::new(Stream::new(
+                Dict::new(),
+                Bytes::new(ttf_bytes.to_vec()),
+            ))),
+            &budget,
+        );
+        let mut fd = Dict::new();
+        fd.insert(
+            Name::from("Type"),
+            Value::Name(Name::from("FontDescriptor")),
+        );
+        fd.insert(
+            Name::from("FontName"),
+            Value::Name(Name::from("VariableLatin")),
+        );
+        fd.insert(Name::from("Flags"), Value::Integer(32)); // NonSymbolic
+        fd.insert(Name::from("MissingWidth"), Value::Integer(333));
+        fd.insert(
+            Name::from("FontFile2"),
+            Value::Reference(Reference::new(prog_num, 0)),
+        );
+        let fd_num = add_obj(&mut tx, &Value::Dict(fd), &budget);
+
+        let tu_bytes = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+            1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+            2 beginbfchar\n<01> <00660069>\n<02> <0000>\nendbfchar\n\
+            endcmap\nend\nend\n";
+        let tu_num = add_obj(
+            &mut tx,
+            &Value::Stream(Box::new(Stream::new(
+                Dict::new(),
+                Bytes::new(tu_bytes.to_vec()),
+            ))),
+            &budget,
+        );
+
+        // TrueType without /Widths: reads hmtx advances via cmap.
+        let mut tt_no_w = Dict::new();
+        tt_no_w.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        tt_no_w.insert(Name::from("Subtype"), Value::Name(Name::from("TrueType")));
+        tt_no_w.insert(
+            Name::from("BaseFont"),
+            Value::Name(Name::from("VariableLatin")),
+        );
+        tt_no_w.insert(
+            Name::from("Encoding"),
+            Value::Name(Name::from("WinAnsiEncoding")),
+        );
+        tt_no_w.insert(
+            Name::from("FontDescriptor"),
+            Value::Reference(Reference::new(fd_num, 0)),
+        );
+        tt_no_w.insert(
+            Name::from("ToUnicode"),
+            Value::Reference(Reference::new(tu_num, 0)),
+        );
+        let tt_no_w_num = add_obj(&mut tx, &Value::Dict(tt_no_w), &budget);
+
+        // TrueType with /Widths + /MissingWidth + invalid FontFile2 (must not decompress FontFile2).
+        let mut bad_prog_dict = Dict::new();
+        bad_prog_dict.insert(Name::from("Filter"), Value::Name(Name::from("FlateDecode")));
+        let bad_prog_num = add_obj(
+            &mut tx,
+            &Value::Stream(Box::new(Stream::new(
+                bad_prog_dict,
+                Bytes::new(b"not-valid-zlib".to_vec()),
+            ))),
+            &budget,
+        );
+        let mut fd_lazy = Dict::new();
+        fd_lazy.insert(
+            Name::from("Type"),
+            Value::Name(Name::from("FontDescriptor")),
+        );
+        fd_lazy.insert(Name::from("Flags"), Value::Integer(32));
+        fd_lazy.insert(Name::from("MissingWidth"), Value::Integer(333));
+        fd_lazy.insert(
+            Name::from("FontFile2"),
+            Value::Reference(Reference::new(bad_prog_num, 0)),
+        );
+        let fd_lazy_num = add_obj(&mut tx, &Value::Dict(fd_lazy), &budget);
+        let mut widths = Array::new();
+        widths.push(Value::Integer(444));
+        let mut tt_with_w = Dict::new();
+        tt_with_w.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        tt_with_w.insert(Name::from("Subtype"), Value::Name(Name::from("TrueType")));
+        tt_with_w.insert(Name::from("FirstChar"), Value::Integer(65));
+        tt_with_w.insert(Name::from("LastChar"), Value::Integer(65));
+        tt_with_w.insert(Name::from("Widths"), Value::Array(widths));
+        tt_with_w.insert(
+            Name::from("Encoding"),
+            Value::Name(Name::from("WinAnsiEncoding")),
+        );
+        tt_with_w.insert(
+            Name::from("FontDescriptor"),
+            Value::Reference(Reference::new(fd_lazy_num, 0)),
+        );
+        let tt_with_w_num = add_obj(&mut tx, &Value::Dict(tt_with_w), &budget);
+
+        tx.commit(&budget).unwrap();
+        let version = doc.current();
+
+        let obj1 = version.get(tt_no_w_num, &budget).unwrap().unwrap();
+        let Value::Dict(d1) = &**obj1.value() else {
+            panic!("expected dict");
+        };
+        let info1 = inspect_simple(&version, d1, &budget).unwrap().unwrap();
+        let texts1: BTreeMap<u8, String> = info1.texts.into_iter().collect();
+        assert_eq!(texts1.get(&1).map(String::as_str), Some("fi"));
+        assert!(!texts1.contains_key(&2)); // '\0' in ToUnicode is skipped
+        assert_eq!(texts1.get(&b'A').map(String::as_str), Some("A"));
+        assert!(info1.advances[b'A' as usize] > 0.0);
+
+        // Tight FontInputSize budget rejects reading FontFile2 when /Widths is absent.
+        let tight = Budget::default().with_limit(LimitCode::FontInputSize, Some(16));
+        assert_eq!(
+            inspect_simple(&version, d1, &tight)
+                .unwrap_err()
+                .limit()
+                .unwrap()
+                .code(),
+            LimitCode::FontInputSize
+        );
+
+        let obj2 = version.get(tt_with_w_num, &budget).unwrap().unwrap();
+        let Value::Dict(d2) = &**obj2.value() else {
+            panic!("expected dict");
+        };
+        let info2 = inspect_simple(&version, d2, &budget).unwrap().unwrap();
+        assert_eq!(info2.advances[65], 444.0);
+        assert_eq!(info2.advances[66], 333.0);
+    }
+
+    #[test]
+    fn inspect_type3_without_tounicode_uses_encoding_agl() {
+        let doc = empty_doc();
+        let budget = Budget::default();
+        let mut tx = doc.begin();
+
+        let proc_a = Stream::new(Dict::new(), Bytes::new(b"30 0 d0 0 0 20 20 re f".to_vec()));
+        let proc_a_num = add_obj(&mut tx, &Value::Stream(Box::new(proc_a)), &budget);
+        let mut procs = Dict::new();
+        procs.insert(
+            Name::from("A"),
+            Value::Reference(Reference::new(proc_a_num, 0)),
+        );
+        let mut enc = Dict::new();
+        enc.insert(Name::from("Type"), Value::Name(Name::from("Encoding")));
+        let mut diffs = Array::new();
+        diffs.push(Value::Integer(65));
+        diffs.push(Value::Name(Name::from("A")));
+        enc.insert(Name::from("Differences"), Value::Array(diffs));
+        let mut font = Dict::new();
+        font.insert(Name::from("Type"), Value::Name(Name::from("Font")));
+        font.insert(Name::from("Subtype"), Value::Name(Name::from("Type3")));
+        font.insert(Name::from("CharProcs"), Value::Dict(procs));
+        font.insert(Name::from("Encoding"), Value::Dict(enc));
+        let font_num = add_obj(&mut tx, &Value::Dict(font), &budget);
+        tx.commit(&budget).unwrap();
+
+        let version = doc.current();
+        let obj = version.get(font_num, &budget).unwrap().unwrap();
+        let Value::Dict(d) = &**obj.value() else {
+            panic!("expected dict");
+        };
+        let info = inspect_type3(&version, d, &budget).unwrap().unwrap();
+        assert!(info.drawable[65]);
+        assert_eq!(info.to_unicode, vec![(65, "A".to_owned())]);
     }
 }
