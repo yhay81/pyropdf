@@ -194,10 +194,7 @@ fn visit_dictionaries(
                 }
             }
             Value::Array(_) => {
-                let Value::Dict(mut page_dict) = copy_for_edit(&page_val, budget)? else {
-                    continue;
-                };
-                let Some(Value::Array(annots)) = page_dict.get_mut("Annots") else {
+                let Value::Array(mut annots) = copy_for_edit(annots_raw, budget)? else {
                     continue;
                 };
                 let mut changed = false;
@@ -208,7 +205,20 @@ fn visit_dictionaries(
                     }
                 }
                 if changed {
-                    transaction.write(page_ref.number(), &Value::Dict(page_dict), budget)?;
+                    let latest_version = transaction.snapshot();
+                    let Some((_, latest_page_val)) =
+                        resolve_ref(&latest_version, Some(&Value::Reference(page_ref)), budget)?
+                    else {
+                        continue;
+                    };
+                    let Value::Dict(mut page_dict) = copy_for_edit(&latest_page_val, budget)?
+                    else {
+                        continue;
+                    };
+                    if let Some(slot) = page_dict.get_mut("Annots") {
+                        *slot = Value::Array(annots);
+                        transaction.write(page_ref.number(), &Value::Dict(page_dict), budget)?;
+                    }
                 }
             }
             _ => {}
@@ -377,9 +387,15 @@ fn remove_actions(
                 && let Some((maybe_ref, aa_val)) = resolve_ref(version, Some(&aa_raw), budget)?
                 && matches!(&*aa_val, Value::Dict(_) | Value::Stream(_))
             {
+                let is_self_aa = maybe_ref.is_some_and(|r| Some(r.number()) == self_number);
                 let mut doomed_keys: BudgetVec<'_, Name> = BudgetVec::new(budget);
                 let mut aa_is_empty = false;
-                if let Some(aa_dict) = dict_or_stream_dict(&aa_val) {
+                let aa_dict_opt = if is_self_aa {
+                    Some(&*dict)
+                } else {
+                    dict_or_stream_dict(&aa_val)
+                };
+                if let Some(aa_dict) = aa_dict_opt {
                     aa_is_empty = aa_dict.is_empty();
                     for (trigger_key, trigger_val) in aa_dict.iter() {
                         if is_doomed_action(version, trigger_val, javascript_only, budget)? {

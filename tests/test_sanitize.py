@@ -531,3 +531,53 @@ def test_deleted_comment_appearance_is_not_counted_as_hidden_text(tmp_path: Path
     assert dict(report2.removed) == {"comments": 1, "hidden_text": 1}
     assert b"HiddenInComment" in doc2.objects[ap_comment].read()
     assert b"HiddenInLink" not in doc2.objects[ap_link].read()
+
+
+def test_self_referential_aa_with_a_is_not_double_counted(tmp_path: Path) -> None:
+    doc = pyropdf.Document()
+    doc.pages.new((200, 100))
+    obj_num = doc.objects.add({"A": {"S": Name("JavaScript"), "JS": "1"}})
+    obj = doc.objects[obj_num]
+    obj["AA"] = obj
+
+    report = doc.sanitize(tmp_path / "out.pdf", **_only("javascript"))
+    assert dict(report.removed) == {"javascript": 1}
+    assert "A" not in doc.objects[obj_num]
+    assert "AA" in doc.objects[obj_num]
+    sanitized = pyropdf.open(tmp_path / "out.pdf")
+    assert present(sanitized, "javascript") == 0
+
+
+def test_direct_annot_aa_pointing_to_page_does_not_resurrect_trigger(tmp_path: Path) -> None:
+    doc = pyropdf.Document()
+    doc.pages.new((200, 100))
+    p4b = doc.pages[0].obj
+    js = {"S": Name("JavaScript"), "JS": "1"}
+    p4b["O"] = js
+    p4b["Annots"] = [
+        {"Type": Name("Annot"), "Subtype": Name("Link"), "Rect": [0, 0, 10, 10], "A": js, "AA": p4b},
+    ]
+
+    report = doc.sanitize(tmp_path / "out.pdf", **_only("javascript"))
+    assert dict(report.removed) == {"javascript": 2}
+    sanitized = pyropdf.open(tmp_path / "out.pdf")
+    assert "O" not in sanitized.pages[0].obj
+    assert "A" not in sanitized.pages[0].obj["Annots"][0]
+    assert present(sanitized, "javascript") == 0
+
+    # Sibling direct annot variant: first annot mutates page via /AA, second sets changed = True.
+    doc2 = pyropdf.Document()
+    doc2.pages.new((200, 100))
+    page2 = doc2.pages[0].obj
+    page2["E"] = js
+    page2["Annots"] = [
+        {"Type": Name("Annot"), "Subtype": Name("Link"), "Rect": [0, 0, 10, 10], "AA": page2},
+        {"Type": Name("Annot"), "Subtype": Name("Link"), "Rect": [10, 0, 20, 10], "A": js},
+    ]
+
+    report2 = doc2.sanitize(tmp_path / "out2.pdf", **_only("javascript"))
+    assert dict(report2.removed) == {"javascript": 2}
+    sanitized2 = pyropdf.open(tmp_path / "out2.pdf")
+    assert "E" not in sanitized2.pages[0].obj
+    assert "A" not in sanitized2.pages[0].obj["Annots"][1]
+    assert present(sanitized2, "javascript") == 0

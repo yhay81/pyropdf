@@ -429,3 +429,158 @@ fn sanitize_skips_hidden_text_inside_deleted_comment_appearances() {
         b"BT /F1 12 Tf 3 Tr (HiddenInComment) Tj ET"
     );
 }
+
+#[test]
+fn sanitize_self_referential_aa_with_a_is_not_double_counted() {
+    // Probe 4A: Single indirect object with /A JS and self-referential /AA.
+    let doc = open(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+        b"<< /Type /Page /Parent 2 0 R >>",
+        b"<< /A << /S /JavaScript /JS (1) >> /AA 4 0 R >>",
+    ]);
+    let budget = Budget::default();
+    let mut tx = doc.begin();
+    let ver = tx.snapshot();
+    let index = PageIndex::build(&mut Reads::new(&ver, &budget)).unwrap();
+    let counts = sanitize(
+        &mut tx,
+        &index,
+        SanitizeOptions {
+            javascript: true,
+            actions: false,
+            attachments: false,
+            metadata: false,
+            comments: false,
+            hidden_text: false,
+            max_forms: 16,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(counts.javascript, 1);
+    let committed = tx.commit(&budget).unwrap();
+    let obj4 = committed.get(4, &budget).unwrap().unwrap();
+    let Value::Dict(dict4) = obj4.value().as_ref() else {
+        panic!("expected dict 4");
+    };
+    assert!(dict4.get("A").is_none());
+    assert!(dict4.get("AA").is_some());
+
+    // Also verify self-referential /AA holding both /A JS and trigger /O JS counts 2, not 3.
+    let doc_both = open(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+        b"<< /Type /Page /Parent 2 0 R >>",
+        b"<< /A << /S /JavaScript /JS (1) >> /O << /S /JavaScript /JS (2) >> /AA 4 0 R >>",
+    ]);
+    let mut tx_both = doc_both.begin();
+    let ver_both = tx_both.snapshot();
+    let index_both = PageIndex::build(&mut Reads::new(&ver_both, &budget)).unwrap();
+    let counts_both = sanitize(
+        &mut tx_both,
+        &index_both,
+        SanitizeOptions {
+            javascript: true,
+            actions: false,
+            attachments: false,
+            metadata: false,
+            comments: false,
+            hidden_text: false,
+            max_forms: 16,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(counts_both.javascript, 2);
+    let committed_both = tx_both.commit(&budget).unwrap();
+    let obj4_both = committed_both.get(4, &budget).unwrap().unwrap();
+    let Value::Dict(dict4_both) = obj4_both.value().as_ref() else {
+        panic!("expected dict 4");
+    };
+    assert!(dict4_both.get("A").is_none());
+    assert!(dict4_both.get("O").is_none());
+    assert!(dict4_both.get("AA").is_some());
+}
+
+#[test]
+fn sanitize_direct_annot_aa_pointing_to_page_does_not_resurrect_page_trigger() {
+    // Probe 4B: Page 3 holds trigger /O JS and direct /Annots whose annot has /A JS and /AA 3 0 R.
+    let doc = open(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+        b"<< /Type /Page /Parent 2 0 R /O << /S /JavaScript /JS (1) >> /Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /JavaScript /JS (2) >> /AA 3 0 R >>] >>",
+    ]);
+    let budget = Budget::default();
+    let mut tx = doc.begin();
+    let ver = tx.snapshot();
+    let index = PageIndex::build(&mut Reads::new(&ver, &budget)).unwrap();
+    let counts = sanitize(
+        &mut tx,
+        &index,
+        SanitizeOptions {
+            javascript: true,
+            actions: false,
+            attachments: false,
+            metadata: false,
+            comments: false,
+            hidden_text: false,
+            max_forms: 16,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(counts.javascript, 2);
+    let committed = tx.commit(&budget).unwrap();
+    let page_obj = committed.get(3, &budget).unwrap().unwrap();
+    let Value::Dict(page_dict) = page_obj.value().as_ref() else {
+        panic!("expected page dict");
+    };
+    assert!(page_dict.get("O").is_none());
+    let Some(Value::Array(annots)) = page_dict.get("Annots") else {
+        panic!("expected Annots array");
+    };
+    let Some(Value::Dict(annot_dict)) = annots.iter().next() else {
+        panic!("expected direct annot dict");
+    };
+    assert!(annot_dict.get("A").is_none());
+
+    // Sibling direct annot variant: first annot edits page_ref via /AA, second annot sets changed = true.
+    let doc_sib = open(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+        b"<< /Type /Page /Parent 2 0 R /E << /S /JavaScript /JS (1) >> /Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /AA 3 0 R >> << /Type /Annot /Subtype /Link /Rect [10 0 20 10] /A << /S /JavaScript /JS (2) >> >>] >>",
+    ]);
+    let mut tx_sib = doc_sib.begin();
+    let ver_sib = tx_sib.snapshot();
+    let index_sib = PageIndex::build(&mut Reads::new(&ver_sib, &budget)).unwrap();
+    let counts_sib = sanitize(
+        &mut tx_sib,
+        &index_sib,
+        SanitizeOptions {
+            javascript: true,
+            actions: false,
+            attachments: false,
+            metadata: false,
+            comments: false,
+            hidden_text: false,
+            max_forms: 16,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(counts_sib.javascript, 2);
+    let committed_sib = tx_sib.commit(&budget).unwrap();
+    let page_obj_sib = committed_sib.get(3, &budget).unwrap().unwrap();
+    let Value::Dict(page_dict_sib) = page_obj_sib.value().as_ref() else {
+        panic!("expected page dict");
+    };
+    assert!(page_dict_sib.get("E").is_none());
+    let Some(Value::Array(annots_sib)) = page_dict_sib.get("Annots") else {
+        panic!("expected Annots array");
+    };
+    let Some(Value::Dict(annot1_sib)) = annots_sib.iter().nth(1) else {
+        panic!("expected second direct annot dict");
+    };
+    assert!(annot1_sib.get("A").is_none());
+}
