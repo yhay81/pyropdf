@@ -559,3 +559,67 @@ def test_validation_and_malformed_pdf_errors() -> None:
         bad.catalog["Collection"] = {"Type": Name("Collection"), "View": Name("C")}
         with pytest.raises(MalformedPdfError, match="Navigator"):
             _ = bad.collection
+
+
+def test_named_page_index_reuses_one_walk_and_tracks_low_level_edits() -> None:
+    from pyropdf import _core  # noqa: PLC0415 - private memo diagnostics.
+
+    with pyropdf.open(_pdf_with_version("1.7")) as doc:
+        first, second = doc.pages[0], doc.pages[1]
+        p0, p1 = doc.objects[first.xref], doc.objects[second.xref]
+        # The first raw (x) is invalid. Its next valid target wins, ahead of its UTF-16 spelling.
+        pairs = doc.objects.add([b"z", p1, b"x", 0, b"\xfe\xff\x00x", p1, b"odd"])
+        leaf = doc.objects.add({"Names": doc.objects[pairs], "Limits": [b"wrong", b"limits"]})
+        root = doc.objects.add({})
+        doc.objects[root]["Kids"] = [doc.objects[leaf], {"Names": [b"x", p0, b"b", p1, b"x", p1]}, doc.objects[root]]
+        doc.catalog["Names"] = {"Pages": doc.objects[root]}
+        mapping = doc.named_pages
+        core = doc._core()  # noqa: SLF001
+        initial = _core.catalog_index_computations(core)
+        assert [(name, page.xref) for name, page in mapping.items()] == [
+            ("b", second.xref),
+            ("x", first.xref),
+            ("z", second.xref),
+            ("x", first.xref),
+        ]
+        assert "\udfff" not in mapping
+        assert _core.catalog_index_computations(core) == initial + 1
+
+        with pytest.raises(ValueError, match="abort"), doc.transaction("temporary target"):  # noqa: PT012
+            doc.objects[pairs][3] = p1
+            assert mapping["x"] == second
+            msg = "abort"
+            raise ValueError(msg)
+        assert mapping["x"] == first
+        doc.objects[pairs][3] = p1
+        assert mapping["x"] == second
+        doc.history.undo()
+        assert mapping["x"] == first
+        doc.history.redo()
+        assert mapping["x"] == second
+
+
+def test_named_page_depth_entry_and_cancellation_limits() -> None:
+    token = pyropdf.CancellationToken()
+    with pyropdf.Document(limits=pyropdf.DocumentLimits(cancellation=token)) as doc:
+        page = doc.pages.new()
+        # String-keyed non-page values still count before duplicate removal.
+        leaf = doc.objects.add({"Names": [b"x", False] * 4097})
+        doc.catalog["Names"] = {"Pages": doc.objects[leaf]}
+        with pytest.raises(LimitError, match="4096-entry") as exc:
+            len(doc.named_pages)
+        assert exc.value.code == "object_count"
+        doc.objects[leaf]["Names"] = [b"x", doc.objects[page.xref]]
+        root = leaf
+        for _ in range(32):
+            root = doc.objects.add({"Kids": [doc.objects[root]]})
+        doc.catalog["Names"]["Pages"] = doc.objects[root]
+        with pytest.raises(LimitError, match="32-level") as exc:
+            len(doc.named_pages)
+        assert exc.value.code == "object_depth"
+        doc.catalog["Names"]["Pages"] = doc.objects[leaf]
+        assert doc.named_pages["x"] == page
+        token.cancel()
+        with pytest.raises(LimitError) as exc:
+            _ = doc.named_pages["x"]
+        assert exc.value.code == "cancelled"

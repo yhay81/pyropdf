@@ -14,6 +14,7 @@ use pyo3::prelude::*;
 mod annotations;
 mod buffers;
 mod cancel;
+mod catalog_index;
 mod changes;
 mod check;
 mod content;
@@ -68,6 +69,8 @@ mod _core {
     use super::buffers::{CharColumns, Column, PathColumns};
     #[pymodule_export]
     use super::cancel::CancellationToken;
+    #[pymodule_export]
+    use super::catalog_index::{_CatalogIndex, catalog_index, catalog_index_computations};
     #[pymodule_export]
     use super::changes::changes;
     #[pymodule_export]

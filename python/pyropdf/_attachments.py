@@ -30,7 +30,7 @@ from pyropdf._collections import (
 )
 from pyropdf._errors import LimitError, PdfError, StaleObjectError
 from pyropdf._limits import _validate_optional_positive_int
-from pyropdf._objects import Array, Dictionary, Name, Stream, String, _encode, _encode_text_string
+from pyropdf._objects import Array, Dictionary, Name, Stream, String, _encode, _encode_text_string, _unlocked
 from pyropdf._profiles import pdfa_claim
 
 if TYPE_CHECKING:
@@ -40,7 +40,6 @@ if TYPE_CHECKING:
 
 _DEFAULT_MAX_EMBEDDED_FILE_SIZE = 64 * 1024 * 1024
 _MAX_INPUT_TEXT_SIZE = 1024 * 1024
-_MAX_TREE_DEPTH = 32
 _MAX_TREE_ENTRIES = 4096
 _RELATED_KEYS = ("F", "UF")
 _RELATED_LIMIT = "embedded_file_input_size"
@@ -191,42 +190,6 @@ def _now() -> str:
 def _text(value: object) -> str | None:
     """Return a text string's text, or ``None`` for another value."""
     return value.text if isinstance(value, String) else None
-
-
-def _pairs(names: object) -> Iterator[_Entry]:
-    """Return the entries of a node's ``/Names``, skipping a key that is not a string."""
-    if isinstance(names, Array):
-        for index in range(1, len(names), 2):
-            key = names[index - 1]
-            if isinstance(key, String):
-                yield _Entry(bytes(key), key.text, names[index], names, index)
-
-
-def _walk(root: object) -> list[_Entry]:
-    """Return the entries of the name tree at ``root`` in tree order, visiting each node once."""
-    entries: list[_Entry] = []
-    seen: set[int | None] = set()
-    stack: list[tuple[object, int]] = [(root, 1)]
-    while stack:
-        node, depth = stack.pop()
-        if not isinstance(node, Dictionary) or (node.is_indirect and node.xref in seen):
-            continue
-        if depth > _MAX_TREE_DEPTH:
-            msg = f"the EmbeddedFiles name tree exceeds the {_MAX_TREE_DEPTH}-level safety limit"
-            code = "object_depth"
-            raise LimitError(code, msg)
-        if node.is_indirect:
-            seen.add(node.xref)
-        for entry in _pairs(node.get("Names")):
-            entries.append(entry)
-            if len(entries) > _MAX_TREE_ENTRIES:
-                msg = f"the EmbeddedFiles name tree exceeds the {_MAX_TREE_ENTRIES}-entry safety limit"
-                code = "object_count"
-                raise LimitError(code, msg)
-        kids = node.get("Kids")
-        if isinstance(kids, Array):
-            stack.extend((kid, depth + 1) for kid in reversed(list(kids)))
-    return entries
 
 
 def _check_inline(value: object) -> None:
@@ -835,25 +798,27 @@ def _dissociate(document: Document, filespec: object) -> None:
         del document.catalog["AF"]
 
 
-def _root(document: Document) -> Dictionary | None:
-    """Return the root of the ``/EmbeddedFiles`` name tree, if the document has one."""
-    names = document.catalog.get("Names")
-    root = names.get("EmbeddedFiles") if isinstance(names, Dictionary) else None
-    return root if isinstance(root, Dictionary) else None
+def _index(document: Document) -> _core._CatalogIndex:
+    return _core.catalog_index(_unlocked(document), named_pages=False)
 
 
-def _entries(document: Document) -> list[_Entry]:
-    """Return the entries of the document's name tree, each name once, sorted by key."""
-    root = _root(document)
-    unique: dict[bytes, _Entry] = {}
-    for entry in _walk(root) if root is not None else []:
-        unique.setdefault(entry.key, entry)
-    return [unique[key] for key in sorted(unique)]
+def _entry(document: Document, index: _core._CatalogIndex, at: int) -> _Entry:
+    key, name, root, path, slot = index.file(at)
+    names = Array(document, root, tuple(path))
+    return _Entry(key, name, names[slot], names, slot)
 
 
 def _lookup(document: Document, name: str) -> _Entry | None:
-    """Return the entry called ``name``, or ``None``."""
-    return next((entry for entry in _entries(document) if entry.name == name), None)
+    """Read the first matching file specification from its original slot."""
+    index = _index(document)
+    at = index.find(str.encode(name, "utf-8", "surrogatepass"))
+    return None if at is None else _entry(document, index, at)
+
+
+def _entries(document: Document) -> list[_Entry]:
+    """Materialize the indexed values for callers that consume every file specification."""
+    index = _index(document)
+    return [_entry(document, index, at) for at in range(len(index))]
 
 
 def _writable(document: Document) -> list[_Entry]:
@@ -869,7 +834,7 @@ class Attachments(Mapping[str, Attachment]):
 
     Iterate this live view for the sorted names, index it for an
     :class:`Attachment`, :meth:`add` a file, and ``del`` one. The
-    ``/EmbeddedFiles`` name tree is read within its bounds on every access.
+    ``/EmbeddedFiles`` name tree is indexed in raw key order for the current document version.
     """
 
     __slots__ = ("_document",)
@@ -880,7 +845,7 @@ class Attachments(Mapping[str, Attachment]):
 
     def _names(self) -> list[str]:
         self._document._ensure_open()  # noqa: SLF001
-        return [entry.name for entry in _entries(self._document)]
+        return _index(self._document).keys()
 
     def __getitem__(self, name: str) -> Attachment:
         """Return the handle of the attachment called ``name``; raise :class:`KeyError` when absent."""
@@ -892,15 +857,20 @@ class Attachments(Mapping[str, Attachment]):
 
     def __len__(self) -> int:
         """Return the number of attachments."""
-        return len(self._names())
+        return len(_index(self._document))
 
     def __contains__(self, name: object) -> bool:
         """Return whether an attachment is called ``name``."""
         if not isinstance(name, str):
             return False
-        _validate_name(name)
+        checked = _validate_name(name)
         self._document._ensure_open()  # noqa: SLF001
-        return _lookup(self._document, name) is not None
+        index = _index(self._document)
+        if type(name) is not str:
+            # A str subclass can supply the reflected comparison used by this mapping.
+            keys = index.keys()
+            return name in keys
+        return index.find(checked.encode("utf-8", "surrogatepass")) is not None
 
     def __delitem__(self, name: str) -> None:
         """Delete the attachment called ``name``; raise :class:`KeyError` when absent."""

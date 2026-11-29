@@ -87,6 +87,12 @@ pub struct _Document {
     /// embed, which `python/pyropdf/_fonts.py` sets; a setting of this
     /// object, not of the document, so unlocking keeps it.
     fallback: RwLock<Fallback>,
+    /// Catalog name trees, shared with private, version-pinned attachment readers.
+    pub(crate) catalog_trees: crate::catalog_index::CatalogMemo,
+    /// A private reader borrows the owner's committed or draft memo until it is dropped.
+    pub(crate) borrows_catalog_trees: bool,
+    /// Catalog reads of uncommitted edits cannot displace the committed indexes.
+    pub(crate) draft_catalog_trees: crate::catalog_index::CatalogMemo,
     /// The reverse-reference index of the latest version that a structural
     /// edit read.
     pub(crate) references: pyropdf_store::refs::Cache,
@@ -162,6 +168,9 @@ impl _Document {
             preflight: pyropdf_engine::bridge::PreflightCache::default(),
             draft_preflight: pyropdf_engine::bridge::PreflightCache::default(),
             fallback: RwLock::new(Fallback::default()),
+            catalog_trees: Arc::new(Memo::new(2)),
+            borrows_catalog_trees: false,
+            draft_catalog_trees: Arc::new(Memo::new(2)),
             references: pyropdf_store::refs::Cache::new(),
             history: Arc::new(history),
         }
@@ -243,6 +252,10 @@ impl _Document {
         self.bridge.clear();
         self.preflight.clear();
         self.draft_preflight.clear();
+        if !self.borrows_catalog_trees {
+            self.catalog_trees.clear();
+        }
+        self.draft_catalog_trees.clear();
         self.references.clear();
     }
 

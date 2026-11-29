@@ -10,6 +10,7 @@
 //! [`MAX_LEAF_PAIRS`] (`64`), and frees unreferenced retired `/Kids` nodes
 //! through [`refs::free_unreferenced`].
 
+pub mod catalog_index;
 mod generic;
 mod name;
 mod number;

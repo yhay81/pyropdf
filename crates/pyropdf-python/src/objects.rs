@@ -546,7 +546,13 @@ pub fn object_lookup<'py>(
 /// Pins a name-tree traversal and payload reads to one store version and budget.
 #[pyfunction]
 pub fn attachment_reader(document: &_Document) -> PyResult<_Document> {
-    crate::errors::boundary(|| Ok(document.import_source(document.reading()?, document.budget())))?
+    crate::errors::boundary(|| {
+        let (version, memo) = crate::catalog_index::version_and_memo(document)?;
+        let mut reader = document.import_source(version, document.budget());
+        reader.catalog_trees = Arc::clone(memo);
+        reader.borrows_catalog_trees = true;
+        Ok(reader)
+    })?
 }
 
 /// Returns the resolved indirect file specification, or the direct slot's incarnation.
