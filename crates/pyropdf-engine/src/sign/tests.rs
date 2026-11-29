@@ -84,6 +84,7 @@ fn signing_fills_the_placeholder_in_place() {
         &mut data,
         reserve,
         &chain(),
+        &Budget::default(),
         |attributes| Ok::<_, ()>(key.sign(attributes)),
         None::<Stamp>,
     )
@@ -126,6 +127,7 @@ fn a_small_reserve_is_refused() {
         &mut data,
         RESERVE,
         &chain(),
+        &Budget::default(),
         |attributes| Ok::<_, ()>(key.sign(attributes)),
         None::<Stamp>,
     );
@@ -145,6 +147,7 @@ fn a_callback_error_passes_through() {
         &mut data,
         2048,
         &chain(),
+        &Budget::default(),
         |_| Err("no key"),
         None::<fn(&[u8], DigestAlgorithm) -> Result<Vec<u8>, &'static str>>,
     );
@@ -159,6 +162,7 @@ fn a_token_must_stamp_the_signature() {
         &mut data,
         2048,
         &chain(),
+        &Budget::default(),
         |attributes| Ok::<_, ()>(key.sign(attributes)),
         Some(|_: &[u8], _| Ok(vec![0x30, 0x00])),
     );
@@ -269,6 +273,7 @@ fn read_tst_info_rejects_malformed_and_non_tst_inputs() {
         &mut data,
         reserve,
         &chain(),
+        &Budget::default(),
         |attributes| Ok::<_, ()>(signer_key.sign(attributes)),
         None::<Stamp>,
     )
@@ -282,5 +287,22 @@ fn read_tst_info_rejects_malformed_and_non_tst_inputs() {
     assert!(matches!(
         verify::read_tst_info(&cms),
         Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn placeholder_scans_cross_chunk_boundaries_and_observe_cancellation() {
+    use pyropdf_store::budget::CancellationToken;
+
+    let mut data = vec![b' '; 64 * 1024 - 3];
+    data.extend_from_slice(PLACEHOLDER_PREFIX);
+    data.extend_from_slice(b"00)");
+    assert!(Placeholder::find_checked(&data, 1, Some(&Budget::default())).is_ok());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let budget = Budget::default().with_cancellation(cancel);
+    assert!(matches!(
+        Placeholder::find_checked(&data, 1, Some(&budget)),
+        Err(Error::Limit(_))
     ));
 }

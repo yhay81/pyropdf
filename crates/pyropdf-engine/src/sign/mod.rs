@@ -12,6 +12,7 @@
 mod algorithms;
 mod key;
 mod pkcs12;
+pub mod ranges;
 mod signer_info;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ use std::ops::Range;
 
 use der::asn1::ObjectIdentifier;
 use der::{Decode, Encode};
+use pyropdf_store::{LimitExceeded, budget::Budget};
 use x509_cert::Certificate;
 
 pub use der;
@@ -48,6 +50,8 @@ pub enum Error {
     /// A key, a certificate, a PKCS#12 file, or a time-stamp token that
     /// cannot be used, with the reason.
     Invalid(String),
+    /// The operation budget refused more work.
+    Limit(LimitExceeded),
     /// The saved document does not hold exactly one placeholder.
     Placeholder(String),
     /// The CMS signature needs more bytes than the caller reserved.
@@ -62,6 +66,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Limit(error) => error.fmt(formatter),
             Self::Invalid(message) | Self::Placeholder(message) => formatter.write_str(message),
             Self::Reserve { needed, reserved } => write!(
                 formatter,
@@ -210,11 +215,13 @@ const PLACEHOLDER_PREFIX: &[u8] = b"/ByteRange [0 9999999999 9999999999 99999999
 enum PlaceholderError {
     Missing,
     Multiple,
+    Limit(LimitExceeded),
 }
 
 impl PlaceholderError {
     fn into_error(self) -> Error {
         let message = match self {
+            Self::Limit(error) => return Error::Limit(error),
             Self::Missing => "the saved document holds no signature placeholder",
             Self::Multiple => "the saved document holds more than one signature placeholder",
         };
@@ -230,16 +237,56 @@ impl Placeholder {
     ///
     /// [`Error::Placeholder`] when `data` holds none, or more than one.
     pub fn find(data: &[u8], reserve: usize) -> Result<Self, Error> {
-        Self::find_with_prefix(
-            data,
-            PLACEHOLDER_PREFIX,
-            "/ByteRange ".len(),
-            " /Contents ".len(),
-            reserve,
-        )
-        .map_err(PlaceholderError::into_error)
+        Self::find_checked(data, reserve, None)
     }
 
+    /// Locates the reserved fields, polling the operation during a long scan.
+    pub fn find_checked(
+        data: &[u8],
+        reserve: usize,
+        budget: Option<&Budget>,
+    ) -> Result<Self, Error> {
+        let poll = || {
+            budget.map_or(Ok(()), |budget| {
+                budget.poll().map_err(PlaceholderError::Limit)
+            })
+        };
+        let result = if data.len() < 64 {
+            poll().map_err(PlaceholderError::into_error)?;
+            Self::find_with_prefix(
+                data,
+                PLACEHOLDER_PREFIX,
+                "/ByteRange ".len(),
+                " /Contents ".len(),
+                reserve,
+            )
+        } else {
+            let finder = memchr::memmem::Finder::new(PLACEHOLDER_PREFIX);
+            Self::scan(
+                data,
+                PLACEHOLDER_PREFIX.len(),
+                "/ByteRange ".len(),
+                " /Contents ".len(),
+                reserve,
+                |remaining| {
+                    for start in (0..remaining.len()).step_by(64 * 1024) {
+                        poll()?;
+                        let end = start
+                            .saturating_add(64 * 1024 + PLACEHOLDER_PREFIX.len() - 1)
+                            .min(remaining.len());
+                        if let Some(at) = finder.find(&remaining[start..end]) {
+                            return Ok(Some(start + at));
+                        }
+                    }
+                    Ok(None)
+                },
+                |zeros| zero_padding(zeros, poll),
+            )
+        };
+        result.map_err(PlaceholderError::into_error)
+    }
+
+    // Tiny inputs can compare the literal directly, without building a vectorized searcher.
     fn find_with_prefix(
         data: &[u8],
         prefix: &[u8],
@@ -247,17 +294,38 @@ impl Placeholder {
         contents_label_len: usize,
         reserve: usize,
     ) -> Result<Self, PlaceholderError> {
+        Self::scan(
+            data,
+            prefix.len(),
+            byte_range_offset,
+            contents_label_len,
+            reserve,
+            |remaining| Ok(find_bytes(remaining, prefix)),
+            |zeros| Ok(zeros.iter().all(|&byte| byte == b'0')),
+        )
+    }
+
+    fn scan(
+        data: &[u8],
+        prefix_len: usize,
+        byte_range_offset: usize,
+        contents_label_len: usize,
+        reserve: usize,
+        find: impl Fn(&[u8]) -> Result<Option<usize>, PlaceholderError>,
+        is_padding: impl Fn(&[u8]) -> Result<bool, PlaceholderError>,
+    ) -> Result<Self, PlaceholderError> {
         let digits = reserve.checked_mul(2).ok_or(PlaceholderError::Missing)?;
         let mut found = None;
         let mut position = 0;
-        while let Some(offset) = find_bytes(&data[position..], prefix) {
+        while let Some(offset) = find(&data[position..])? {
             let start = position + offset;
-            let open = start + prefix.len() - 1;
+            let open = start + prefix_len - 1;
             let close = open.checked_add(1).and_then(|n| n.checked_add(digits));
             let zeros = close.and_then(|close| data.get(open + 1..close));
             if let Some(close) = close
-                && zeros.is_some_and(|zeros| zeros.iter().all(|&byte| byte == b'0'))
                 && data.get(close) == Some(&b')')
+                && let Some(zeros) = zeros
+                && is_padding(zeros)?
             {
                 if found.is_some() {
                     return Err(PlaceholderError::Multiple);
@@ -271,6 +339,47 @@ impl Placeholder {
             position = start + 1;
         }
         found.ok_or(PlaceholderError::Missing)
+    }
+
+    fn prepare(
+        data: &mut [u8],
+        reserve: usize,
+        algorithm: DigestAlgorithm,
+        budget: &Budget,
+        action: &str,
+    ) -> Result<(Self, Vec<u8>), Error> {
+        let placeholder = Self::find_checked(data, reserve, Some(budget))?;
+        let [start, first, second, length] = placeholder.byte_range(data.len());
+        let written = format!("[{start} {first} {second} {length}");
+        if !write_padded_byte_range(
+            &mut data[placeholder.byte_range.clone()],
+            written.as_bytes(),
+        ) {
+            return Err(Error::Placeholder(format!(
+                "the document is too large to {action}"
+            )));
+        }
+        let digest = algorithm
+            .digest_with(&[&data[..first], &data[second..]], || budget.poll())
+            .map_err(Error::Limit)?;
+        Ok((placeholder, digest))
+    }
+
+    fn fill(&self, data: &mut [u8], payload: &[u8], reserve: usize) -> Result<(), Error> {
+        if payload.len() > reserve {
+            return Err(Error::Reserve {
+                needed: payload.len(),
+                reserved: reserve,
+            });
+        }
+        let hex = &mut data[self.contents.clone()];
+        let last = hex.len() - 1;
+        hex[0] = b'<';
+        hex[last] = b'>';
+        for (pair, byte) in hex[1..last].as_chunks_mut::<2>().0.iter_mut().zip(payload) {
+            *pair = hex_pair(*byte);
+        }
+        Ok(())
     }
 
     /// Returns the `/ByteRange` values that sign every byte but `/Contents`.
@@ -304,6 +413,48 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+fn zero_padding(
+    bytes: &[u8],
+    mut poll: impl FnMut() -> Result<(), PlaceholderError>,
+) -> Result<bool, PlaceholderError> {
+    for chunk in bytes.chunks(64 * 1024) {
+        poll()?;
+        if chunk.iter().any(|&byte| byte != b'0') {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Fills a document timestamp in place. The TSA receives only the original ranges' digest.
+pub fn timestamp<E>(
+    data: &mut [u8],
+    reserve: usize,
+    algorithm: DigestAlgorithm,
+    budget: &Budget,
+    stamp: impl FnOnce(&[u8], DigestAlgorithm) -> Result<Vec<u8>, E>,
+) -> Result<(), Failure<E>> {
+    let (placeholder, digest) =
+        Placeholder::prepare(data, reserve, algorithm, budget, "timestamp")?;
+    let token = stamp(&digest, algorithm).map_err(Failure::Callback)?;
+    budget.poll().map_err(Error::Limit)?;
+    let invalid = |error| Error::invalid("the time-stamp token is not RFC 3161", error);
+    let info = verify::read_tst_info(&token).map_err(invalid)?;
+    verify::read(&token).map_err(invalid)?;
+    if info.digest != algorithm.name() || info.hashed_message != digest {
+        return Err(Error::Invalid(format!(
+            "the time-stamp token does not stamp the document's {} digest",
+            algorithm.name()
+        ))
+        .into());
+    }
+    if token.len() > reserve {
+        return Err(Error::Invalid(format!("the signature needs {} bytes, more than the {reserve} reserved; timestamp with a larger reserve", token.len())).into());
+    }
+    placeholder.fill(data, &token, reserve)?;
+    Ok(())
+}
+
 /// Signs `data`, a saved document that holds the [`Placeholder`] of
 /// `reserve` bytes, in place.
 ///
@@ -322,23 +473,13 @@ pub fn sign<E>(
     data: &mut [u8],
     reserve: usize,
     chain: &Chain,
+    budget: &Budget,
     signer: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>,
     timestamp: Option<impl FnOnce(&[u8], DigestAlgorithm) -> Result<Vec<u8>, E>>,
 ) -> Result<(), Failure<E>> {
-    let placeholder = Placeholder::find(data, reserve)?;
-    let ranges = placeholder.byte_range(data.len());
-    let written = format!("[{} {} {} {}", ranges[0], ranges[1], ranges[2], ranges[3]);
-    let field = &mut data[placeholder.byte_range.clone()];
-    // The placeholder's width holds every offset of a file under 10 GB.
-    if !write_padded_byte_range(field, written.as_bytes()) {
-        return Err(Error::Placeholder("the document is too large to sign".to_owned()).into());
-    }
-
     let digest_algorithm = chain.digest();
-    let digest = digest_algorithm.digest(&[
-        &data[..placeholder.contents.start],
-        &data[placeholder.contents.end..],
-    ]);
+    let (placeholder, digest) =
+        Placeholder::prepare(data, reserve, digest_algorithm, budget, "sign")?;
     let attributes = signer_info::signed_attributes(chain, &digest)?;
     let signature = signer(&attributes).map_err(Failure::Callback)?;
     let token = match timestamp {
@@ -351,20 +492,7 @@ pub fn sign<E>(
         }
     };
     let signed = signer_info::signed_data(chain, &attributes, &signature, token.as_deref())?;
-    if signed.len() > reserve {
-        return Err(Error::Reserve {
-            needed: signed.len(),
-            reserved: reserve,
-        }
-        .into());
-    }
-    let hex = &mut data[placeholder.contents];
-    hex[0] = b'<';
-    let last = hex.len() - 1;
-    hex[last] = b'>';
-    for (pair, byte) in hex[1..last].as_chunks_mut::<2>().0.iter_mut().zip(&signed) {
-        *pair = hex_pair(*byte);
-    }
+    placeholder.fill(data, &signed, reserve)?;
     Ok(())
 }
 

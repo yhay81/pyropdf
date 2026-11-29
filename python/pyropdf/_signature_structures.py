@@ -665,7 +665,7 @@ def _signed_file_xrefs(document: Document) -> set[int]:
     found = _core.document_file(document._core())  # noqa: SLF001
     if found is None:
         return set()
-    return {number for _, numbers in found[2] for number in numbers}
+    return set(found.object_numbers())
 
 
 def _parse_field_lock_dict(raw: object, *, transform: bool = False) -> FieldLock | None:

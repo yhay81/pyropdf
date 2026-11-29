@@ -162,8 +162,8 @@ mod _core {
     use super::shadings::{CanvasShadings, canvas_gradient, canvas_gradient_pattern};
     #[pymodule_export]
     use super::sign::{
-        _Signer, begin_signing, certificate_read, document_file, rfc3161_tst_info, sign_document,
-        signature_modifications, signature_read, timestamp_document, verify_ecdsa,
+        _SignatureFile, _SignedRanges, _Signer, begin_signing, certificate_read, document_file,
+        rfc3161_tst_info, sign_document, signature_read, timestamp_document, verify_ecdsa,
     };
     #[pymodule_export]
     use super::text::{

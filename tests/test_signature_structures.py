@@ -1721,3 +1721,19 @@ def test_parse_rfc3161_tst_info_handles_padding_fractions_and_malformed_der(pki:
     for bad in (b"", b"\x30\x03\x02\x01\x00", wrong_econtent):
         with pytest.raises(ValueError, match=r"time-stamp|TSTInfo|SignedData|DER"):
             parse_rfc3161_tst_info(bad)
+
+
+@pytest.mark.parametrize("buffer", ["bytearray", "strided-memoryview"])
+def test_document_timestamp_accepts_callback_buffers(pki: LocalPki, buffer: str) -> None:
+    def authority(digest: bytes, algorithm: str) -> bytearray | memoryview:
+        token = pki.timestamper(digest, algorithm)
+        if buffer == "bytearray":
+            return bytearray(token)
+        interleaved = bytearray(2 * len(token))
+        interleaved[::2] = token
+        return memoryview(interleaved)[::2]
+
+    with pyropdf.open(DOCUMENT.read_bytes()) as doc:
+        doc.timestamp(authority)  # ty: ignore[invalid-argument-type] - accepts bytes-compatible callback results.
+        [stamp] = doc.signatures
+        assert stamp.verify(pki.trust)

@@ -46,7 +46,7 @@ panic = "unwind"
 # Size-optimize the PDF store, engine, font metrics/parsing, and PyO3 runtime
 # glue at level `s`, and strictly cold-path crates (Arlington schema, text
 # shaping, CJK CMaps, RTen non-GEMM/model-loading, image/SVG/XML/Unicode
-# codecs, and PAdES/X.509/CMS/PKCS/PDF crypto) at level `z` (#858, #1110,
+# codecs, and PAdES/X.509/CMS/PKCS/PDF crypto other than bulk SHA-2) at level `z` (#858, #1110,
 # #1164, #1264). The binding crate (`pyropdf-python`, which drives fat LTO),
 # rasterizer (`vello_cpu`, `vello_common`, `ab_glyph_rasterizer`),
 # matrix-multiplication kernels (`rten-gemm`), core PDF parser/interpreter
@@ -298,8 +298,9 @@ opt-level = "z"
 [profile.release.package.sha1]
 opt-level = "z"
 
+# SHA-2 hashes both original byte ranges of large signed PDFs (#1305).
 [profile.release.package.sha2]
-opt-level = "z"
+opt-level = 2
 
 [profile.release.package.sha3]
 opt-level = "z"

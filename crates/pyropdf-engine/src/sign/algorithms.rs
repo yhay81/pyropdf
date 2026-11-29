@@ -74,7 +74,9 @@ impl DigestAlgorithm {
             .find(|algorithm| algorithm.oid() == oid)
     }
 
-    pub(super) fn named(name: &str) -> Option<Self> {
+    /// Finds a digest accepted when creating a new signature or timestamp.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|algorithm| algorithm.name() == name)
@@ -91,37 +93,61 @@ impl DigestAlgorithm {
 
     /// Returns the digest of the concatenated parts without copying the input.
     #[must_use]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "all hash outputs are at most 64 bytes"
-    )]
     pub fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
-        fn fixed<D: Digest>(parts: &[&[u8]]) -> Vec<u8> {
-            let mut hash = D::new();
-            for part in parts {
-                hash.update(part);
-            }
-            hash.finalize().to_vec()
-        }
+        self.digest_with(parts, || Ok::<_, std::convert::Infallible>(()))
+            .expect("an infallible poll")
+    }
+
+    pub(crate) fn digest_with<E>(
+        self,
+        parts: &[&[u8]],
+        poll: impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<u8>, E> {
         match self {
-            Self::Sha256 => fixed::<Sha256>(parts),
-            Self::Sha384 => fixed::<Sha384>(parts),
-            Self::Sha512 => fixed::<Sha512>(parts),
-            Self::Sha3_256 => fixed::<Sha3_256>(parts),
-            Self::Sha3_384 => fixed::<Sha3_384>(parts),
-            Self::Sha3_512 => fixed::<Sha3_512>(parts),
+            Self::Sha256 => fixed::<Sha256, _>(parts, poll),
+            Self::Sha384 => fixed::<Sha384, _>(parts, poll),
+            Self::Sha512 => fixed::<Sha512, _>(parts, poll),
+            Self::Sha3_256 => fixed::<Sha3_256, _>(parts, poll),
+            Self::Sha3_384 => fixed::<Sha3_384, _>(parts, poll),
+            Self::Sha3_512 => fixed::<Sha3_512, _>(parts, poll),
             Self::Shake256 => {
                 use sha3::digest::{ExtendableOutput, Update};
                 let mut hash = Shake256::default();
-                for part in parts {
-                    hash.update(part);
-                }
+                update_chunks(parts, poll, |chunk| hash.update(chunk))?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "RFC 8419 fixes the output at 64 bytes"
+                )]
                 let mut bytes = vec![0; 64];
                 hash.finalize_xof_into(&mut bytes);
-                bytes
+                Ok(bytes)
             }
         }
     }
+}
+
+fn update_chunks<E>(
+    parts: &[&[u8]],
+    mut poll: impl FnMut() -> Result<(), E>,
+    mut update: impl FnMut(&[u8]),
+) -> Result<(), E> {
+    for part in parts {
+        for chunk in part.chunks(64 * 1024) {
+            poll()?;
+            update(chunk);
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the hash result is at most 64 bytes"
+)]
+fn fixed<D: Digest, E>(parts: &[&[u8]], poll: impl FnMut() -> Result<(), E>) -> Result<Vec<u8>, E> {
+    let mut hash = D::new();
+    update_chunks(parts, poll, |chunk| hash.update(chunk))?;
+    Ok(hash.finalize().to_vec())
 }
 
 /// Computes a digest using the algorithm name exposed to callers.

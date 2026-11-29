@@ -438,84 +438,6 @@ def _declare_signature_extensions(document: Document, hash_extension: bool, curv
             )
 
 
-def _find_placeholder(data: bytes, reserve: int) -> tuple[slice, slice]:
-    """Locate the single ``/ByteRange`` and ``/Contents`` placeholder slices in ``data``."""
-    start, first, second, third = _BYTE_RANGE_PLACEHOLDER
-    prefix = f"/ByteRange [{start} {first} {second} {third}] /Contents (".encode("ascii")
-    digits = 2 * reserve
-    found: tuple[slice, slice] | None = None
-    pos = 0
-    while (idx := data.find(prefix, pos)) != -1:
-        open_paren = idx + len(prefix) - 1
-        close_paren = open_paren + 1 + digits
-        if (
-            close_paren < len(data)
-            and data[close_paren] == ord(")")
-            and data[open_paren + 1 : close_paren] == b"0" * digits
-        ):
-            if found is not None:
-                msg = "the saved document holds more than one signature placeholder"
-                raise PdfError(msg)
-            byte_range_slice = slice(idx + len(b"/ByteRange "), open_paren - len(b" /Contents "))
-            contents_slice = slice(open_paren, close_paren + 1)
-            found = (byte_range_slice, contents_slice)
-        pos = idx + 1
-    if found is None:
-        msg = "the saved document holds no signature placeholder"
-        raise PdfError(msg)
-    return found
-
-
-def _fill_timestamp(
-    saved_bytes: bytes,
-    reserve: int,
-    timestamper: Timestamper,
-    digest_algorithm: str,
-) -> bytes:
-    """Patch ``/ByteRange`` and ``/Contents`` with an RFC 3161 ``TimeStampToken`` over ``saved_bytes``."""
-    data = bytearray(saved_bytes)
-    br_slice, contents_slice = _find_placeholder(saved_bytes, reserve)
-    c_start = contents_slice.start
-    c_end = contents_slice.stop
-    written = f"[0 {c_start} {c_end} {len(data) - c_end}".encode("ascii")
-    br_len = br_slice.stop - br_slice.start
-    padding_len = (br_len - 1) - len(written)
-    if padding_len < 0:
-        msg = "the document is too large to timestamp"
-        raise PdfError(msg)
-    data[br_slice.start : br_slice.start + len(written)] = written
-    data[br_slice.start + len(written) : br_slice.stop - 1] = b" " * padding_len
-
-    digest = _digest(digest_algorithm, bytes(data[:c_start]) + bytes(data[c_end:]))
-    if digest is None:
-        msg = f"unsupported timestamp digest {digest_algorithm}"
-        raise ValueError(msg)
-    raw_token = timestamper(digest, digest_algorithm)
-    if not isinstance(raw_token, (bytes, bytearray, memoryview)):
-        msg = f"the timestamper must return bytes: {type(raw_token).__name__}"
-        raise TypeError(msg)
-    token = bytes(raw_token)
-    try:
-        _, imprint_alg, hashed_message, _ = parse_rfc3161_tst_info(token)
-        _core.signature_read(token)
-    except LimitError:
-        raise
-    except (ValueError, PdfError) as error:
-        msg = f"the time-stamp token is not RFC 3161: {error}"
-        raise ValueError(msg) from error
-    if imprint_alg != digest_algorithm or hashed_message != digest:
-        msg = f"the time-stamp token does not stamp the document's {digest_algorithm} digest"
-        raise ValueError(msg)
-    if len(token) > reserve:
-        msg = (
-            f"the signature needs {len(token)} bytes, more than the {reserve} reserved; timestamp with a larger reserve"
-        )
-        raise ValueError(msg)
-    hex_body = token.hex().encode("ascii") + b"0" * (2 * (reserve - len(token)))
-    data[c_start:c_end] = b"<" + hex_body + b">"
-    return bytes(data)
-
-
 def timestamp(
     document: Document,
     timestamper: Timestamper,
@@ -562,9 +484,7 @@ def timestamp(
             signature_number = document.objects.add(entries)
             sig_obj = document.objects[signature_number]
             _signature_field(document, field, sig_obj)
-        stamped = _core.timestamp_document(
-            core, signature_number, reserve, lambda data: _fill_timestamp(data, reserve, timestamper, digest_algorithm)
-        )
+        stamped = _core.timestamp_document(core, signature_number, reserve, timestamper, digest_algorithm)
     except BaseException:
         _core.end_transaction(core, False)  # noqa: FBT003 - release the failed signing transaction.
         raise
@@ -694,8 +614,6 @@ def _pem_certificates(pem: bytes) -> list[bytes]:
 def signatures(document: Document) -> list[Signature]:
     """Return the signed signature fields of ``document``, in field order; see :attr:`Document.signatures`."""
     found = _core.document_file(document._core())  # noqa: SLF001
-    ends = [] if found is None else [end for end, _ in found[2]]
-    origin = 0 if found is None else found[1]
     out = []
     for name in document.form:
         item = document.form[name]
@@ -711,7 +629,7 @@ def signatures(document: Document) -> list[Signature]:
             ranges = ()
         revision = None
         if len(ranges) == 4 and all(part >= 0 for part in ranges) and found is not None:  # noqa: PLR2004 - two ranges of start and length
-            revision = _revision(found[0], origin + ranges[2] + ranges[3], ends)
+            revision = found.revision(ranges[2] + ranges[3])
         sig = Signature(field=name, xref=value.xref, byte_range=ranges, revision=revision)
         object.__setattr__(sig, "_document", document)
         out.append(sig)
@@ -725,16 +643,6 @@ def _inherited(node: Any, key: str) -> Any:  # noqa: ANN401 - a PDF value
         if key in node:
             return node[key]
         node = node.get("Parent")
-    return None
-
-
-def _revision(data: bytes, end: int, ends: list[int | None]) -> int | None:
-    """Return the revision that ends at ``end``, or after only an end-of-line marker that follows it."""
-    if end < 0:
-        return None
-    for index, revision_end in enumerate(ends):
-        if revision_end is not None and 0 <= end <= revision_end and not data[end:revision_end].strip(b"\r\n"):
-            return index
     return None
 
 
@@ -754,19 +662,6 @@ def _failure(problem: str, *, covers: bool = False, valid: bool | None = None) -
     )
 
 
-def _byte_range_bounds(
-    byte_range: tuple[int, ...], origin: int, total_len: int
-) -> tuple[int, int, int, int, int] | str:
-    """Validate and resolve a 4-integer ``/ByteRange`` into ``(start, a, b, c, length)`` or an error message."""
-    start, first, second, length = byte_range
-    if min(start, first, second, length) < 0:
-        return "the /ByteRange contains negative values"
-    a, b, c = origin + start, origin + start + first, origin + second
-    if b > c or c + length > total_len:
-        return "the /ByteRange is outside the document or overlaps"
-    return start, a, b, c, length
-
-
 def _verify(signature: Signature, anchors: list[bytes] | None) -> SignatureVerification:  # noqa: C901, PLR0912
     problems: list[str] = []
     document = getattr(signature, "_document", None)
@@ -774,28 +669,22 @@ def _verify(signature: Signature, anchors: list[bytes] | None) -> SignatureVerif
     if found is None or len(signature.byte_range) != 4:  # noqa: PLR2004 - two ranges
         reason = "the document was not read from a file" if found is None else "the /ByteRange is not two ranges"
         return _failure(reason)
-    data, origin, revisions = found
-    bounds = _byte_range_bounds(signature.byte_range, origin, len(data))
-    if isinstance(bounds, str):
-        return _failure(bounds, covers=False, valid=False)
-    start, a, b, c, length = bounds
-    covers = (
-        start == 0 and b < c and data[b : b + 1] == b"<" and data[c - 1 : c] == b">" and signature.revision is not None
-    )
+    try:
+        signed = found.ranges(signature.byte_range)
+    except ValueError as error:
+        return _failure(str(error), covers=False, valid=False)
+    covers = signed.encloses_contents and signature.revision is not None
     if not covers:
         problems.append("the byte ranges do not cover the whole signed revision except /Contents")
-    signed = data[a:b] + data[c : c + length]
     try:
-        contents = bytes.fromhex(data[b + 1 : c - 1].decode("latin-1")) if b + 1 < c - 1 else b""
+        contents = signed.contents()
         if signature.is_timestamp:
-            assert document is not None  # noqa: S101 - found came from document.
             return _verify_doc_timestamp(
-                document,
+                found,
                 signature,
                 signed,
                 contents,
                 covers=covers,
-                revisions=revisions,
                 anchors=anchors,
                 problems=problems,
             )
@@ -830,13 +719,6 @@ def _verify(signature: Signature, anchors: list[bytes] | None) -> SignatureVerif
         trusted = signer_index is not None and _trusted(
             certificates[signer_index], certificates, anchors, when or datetime.now(UTC), problems
         )
-    later = {number for _, numbers in revisions[(signature.revision or 0) + 1 :] for number in numbers}
-    assert document is not None  # noqa: S101 - found came from document.
-    modifications = (
-        _core.signature_modifications(document._core(), signature.revision)  # noqa: SLF001
-        if signature.revision is not None and later
-        else "none"
-    )
     return SignatureVerification(
         intact=intact,
         covers_revision=covers,
@@ -846,12 +728,12 @@ def _verify(signature: Signature, anchors: list[bytes] | None) -> SignatureVerif
         signing_time=None if signing_time is None else datetime.fromtimestamp(signing_time, UTC),
         timestamp=stamp_time,
         timestamp_valid=stamp_valid,
-        modifications=modifications,
+        modifications=found.modifications(signature.revision),
         problems=tuple(problems),
     )
 
 
-def _digest_matches(alg: str, data: bytes, expected: bytes | None, problems: list[str]) -> bool:
+def _digest_matches(alg: str, data: bytes | _core._SignedRanges, expected: bytes | None, problems: list[str]) -> bool:
     computed = _digest(alg, data)
     if computed is None:
         problems.append(f"the digest algorithm {alg} is not one that pyropdf computes")
@@ -860,13 +742,12 @@ def _digest_matches(alg: str, data: bytes, expected: bytes | None, problems: lis
 
 
 def _verify_doc_timestamp(  # noqa: PLR0913 - all pieces of one timestamp verification.
-    document: Document,
+    found: _core._SignatureFile,
     signature: Signature,
-    signed: bytes,
+    signed: _core._SignedRanges,
     contents: bytes,
     *,
     covers: bool,
-    revisions: list[tuple[int | None, list[int]]],
     anchors: list[bytes] | None,
     problems: list[str],
 ) -> SignatureVerification:
@@ -902,12 +783,6 @@ def _verify_doc_timestamp(  # noqa: PLR0913 - all pieces of one timestamp verifi
         trusted = signer_index is not None and _trusted(
             certificates[signer_index], certificates, anchors, stamp_time, problems
         )
-    later = {number for _, numbers in revisions[(signature.revision or 0) + 1 :] for number in numbers}
-    modifications = (
-        _core.signature_modifications(document._core(), signature.revision)  # noqa: SLF001
-        if signature.revision is not None and later
-        else "none"
-    )
     return SignatureVerification(
         intact=intact,
         covers_revision=covers,
@@ -917,15 +792,21 @@ def _verify_doc_timestamp(  # noqa: PLR0913 - all pieces of one timestamp verifi
         signing_time=None if signing_time is None else datetime.fromtimestamp(signing_time, UTC),
         timestamp=stamp_time,
         timestamp_valid=stamp_valid,
-        modifications=modifications,
+        modifications=found.modifications(signature.revision),
         problems=tuple(problems),
     )
 
 
-def _digest(name: str, data: bytes) -> bytes | None:
+def _digest(name: str, data: bytes | _core._SignedRanges) -> bytes | None:
     import hashlib  # noqa: PLC0415
 
     try:
+        if not isinstance(data, bytes):
+            if (digest := data.digest(name)) is not None:
+                return digest
+            legacy = hashlib.new(name)
+            data.update_hash(legacy.update)
+            return legacy.digest()
         if name == "shake256":
             return hashlib.shake_256(data).digest(64)
         return hashlib.new(name, data).digest()
@@ -933,7 +814,7 @@ def _digest(name: str, data: bytes) -> bytes | None:
         return None
 
 
-def _check(check: _core._Check, content: bytes, problems: list[str]) -> bool | None:
+def _check(check: _core._Check, content: bytes | _core._SignedRanges, problems: list[str]) -> bool | None:
     """Return whether one signature verifies: ``None`` when pyropdf cannot check it."""
     key, scheme, digest_name, signature, message, _ = check
     signed_bytes = content if message is None else message
@@ -953,7 +834,9 @@ def _check(check: _core._Check, content: bytes, problems: list[str]) -> bool | N
     return _check_external(check, signed_bytes, prehash, problems)
 
 
-def _check_external(check: _core._Check, signed_bytes: bytes, prehash: bytes, problems: list[str]) -> bool | None:
+def _check_external(
+    check: _core._Check, signed_bytes: bytes | _core._SignedRanges, prehash: bytes, problems: list[str]
+) -> bool | None:
     try:
         from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm  # noqa: PLC0415
     except ImportError:
@@ -988,7 +871,7 @@ def _backend_hash(name: str) -> HashAlgorithm:
     return factory()
 
 
-def _verify_external_key(check: _core._Check, signed_bytes: bytes, prehash: bytes) -> bool:
+def _verify_external_key(check: _core._Check, signed_bytes: bytes | _core._SignedRanges, prehash: bytes) -> bool:
     from cryptography.exceptions import UnsupportedAlgorithm  # noqa: PLC0415
     from cryptography.hazmat.primitives import serialization  # noqa: PLC0415
     from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, padding, rsa  # noqa: PLC0415
@@ -999,7 +882,8 @@ def _verify_external_key(check: _core._Check, signed_bytes: bytes, prehash: byte
     if (scheme == "ed25519" and isinstance(public, ed25519.Ed25519PublicKey)) or (
         scheme == "ed448" and isinstance(public, ed448.Ed448PublicKey)
     ):
-        public.verify(signature, signed_bytes)
+        message = signed_bytes if isinstance(signed_bytes, bytes) else signed_bytes.message()
+        public.verify(signature, message)
         return True
     if scheme == "ecdsa" and isinstance(public, ec.EllipticCurvePublicKey):
         if public.curve.name not in ("secp521r1", "brainpoolP256r1", "brainpoolP384r1", "brainpoolP512r1"):
