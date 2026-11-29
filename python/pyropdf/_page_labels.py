@@ -13,20 +13,16 @@ from typing import TYPE_CHECKING
 
 from pyropdf import _core
 from pyropdf._errors import LimitError
-from pyropdf._objects import Array, Dictionary, Name, String, _encode
+from pyropdf._objects import Name, _encode, _unlocked
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Iterable
 
     from pyropdf._document import Document
     from pyropdf._limit_codes import LimitCode
 
 #: Ranges that one tree holds or that one assignment writes.
 _MAX_PAGE_LABEL_RANGES = 4096
-#: Levels of the tree below its root that a read follows.
-_MAX_TREE_DEPTH = 32
-#: Kids that a read follows, over the whole tree.
-_MAX_TREE_EDGES = 4096
 #: UTF-8 bytes of the styles and prefixes of one tree or one assignment.
 _MAX_PAGE_LABEL_TEXT_SIZE = 1024 * 1024
 
@@ -44,9 +40,6 @@ class PageLabelStyle(enum.StrEnum):
     """A to Z, then AA to ZZ"""
     LOWER_LETTERS = "a"
     """a to z, then aa to zz"""
-
-
-_PAGE_LABEL_STYLES = frozenset(style.value for style in PageLabelStyle)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -99,21 +92,25 @@ class PageLabelRange:
 
     def label(self, page: int) -> str:
         """Return the label of zero-based ``page``, which the range must cover."""
-        number = page - self.start + self.first
-        match self.style:
-            case PageLabelStyle.DECIMAL:
-                digits = str(number)
-            case PageLabelStyle.UPPER_ROMAN:
-                digits = _roman(number)
-            case PageLabelStyle.LOWER_ROMAN:
-                digits = _roman(number).lower()
-            case PageLabelStyle.UPPER_LETTERS:
-                digits = _letters(number)
-            case PageLabelStyle.LOWER_LETTERS:
-                digits = _letters(number).lower()
-            case _:
-                digits = ""
-        return self.prefix + digits
+        return _format_label(page - self.start + self.first, self.style, self.prefix)
+
+
+def _format_label(number: int, style: PageLabelStyle | str | None, prefix: str) -> str:
+    """Format validated public ranges and rows returned directly from the native index."""
+    match style:
+        case PageLabelStyle.DECIMAL:
+            digits = str(number)
+        case PageLabelStyle.UPPER_ROMAN:
+            digits = _roman(number)
+        case PageLabelStyle.LOWER_ROMAN:
+            digits = _roman(number).lower()
+        case PageLabelStyle.UPPER_LETTERS:
+            digits = _letters(number)
+        case PageLabelStyle.LOWER_LETTERS:
+            digits = _letters(number).lower()
+        case _:
+            digits = ""
+    return prefix + digits
 
 
 _ROMAN = (
@@ -148,101 +145,40 @@ def _letters(n: int) -> str:
     return letter * ((n - 1) // 26 + 1)
 
 
-def _label(ranges: Sequence[PageLabelRange], page: int) -> str:
-    """Return the label of zero-based ``page`` under sorted ``ranges``, or ``""``."""
-    applicable = None
-    for page_range in ranges:
-        if page_range.start > page:
-            break
-        applicable = page_range
-    return "" if applicable is None else applicable.label(page)
-
-
 def _text_size(text: str) -> int:
     return len(text.encode("utf-8", "surrogatepass"))
 
 
-def _range(start: object, entry: object) -> tuple[PageLabelRange, int] | None:
-    """Return the range of one ``/Nums`` pair and its text size, or ``None`` for a pair that is not one."""
-    if isinstance(start, bool) or not isinstance(start, int) or start < 0 or not isinstance(entry, Dictionary):
-        return None
-    style = entry.get("S")
-    prefix = entry.get("P")
-    first = entry.get("St")
-    text = prefix.text if isinstance(prefix, String) else ""
-    # An unsupported stored style keeps its prefix without adding a number.
-    page_style = str(style) if isinstance(style, Name) and style in _PAGE_LABEL_STYLES else None
-    number = first if isinstance(first, int) and not isinstance(first, bool) and first >= 1 else 1
-    return PageLabelRange(start, page_style, text, number), _text_size(text) + len(page_style or "")
-
-
-def _nodes(root: Dictionary) -> Iterator[Dictionary]:
-    """Yield the nodes of the tree at ``root`` in order, each indirect one once.
-
-    The walk keeps an explicit stack and raises ``LimitError`` past
-    ``_MAX_TREE_DEPTH`` levels or ``_MAX_TREE_EDGES`` kids.
-    """
-    seen = {root.xref} if root.is_indirect else set()
-    stack: list[tuple[Dictionary, int]] = [(root, 0)]
-    edges = 0
-    while stack:
-        node, depth = stack.pop()
-        yield node
-        kids = node.get("Kids")
-        if not isinstance(kids, Array):
-            continue
-        if depth == _MAX_TREE_DEPTH:
-            code: LimitCode = "page_label_tree_depth"
-            msg = f"the page label tree is deeper than {_MAX_TREE_DEPTH} levels"
-            raise LimitError(code, msg)
-        # Reversed, so that the stack visits the kids in order.
-        for at in reversed(range(len(kids))):
-            edges += 1
-            if edges > _MAX_TREE_EDGES:
-                code = "page_label_tree_edges"
-                msg = f"the page label tree has more than {_MAX_TREE_EDGES} kids"
-                raise LimitError(code, msg)
-            kid = kids[at]
-            if not isinstance(kid, Dictionary) or (kid.is_indirect and kid.xref in seen):
-                continue
-            if kid.is_indirect:
-                seen.add(kid.xref)
-            stack.append((kid, depth + 1))
-
-
 def _read_page_labels(document: Document) -> list[PageLabelRange]:
-    """Return the document's page label ranges in page order, the first of each start alone.
+    """Materialize the public ranges from the current version's sorted index."""
+    return [PageLabelRange(*row) for row in _core.page_label_ranges(_unlocked(document))]
 
-    Past the limits of ``_nodes``, ``_MAX_PAGE_LABEL_RANGES`` ranges, or
-    ``_MAX_PAGE_LABEL_TEXT_SIZE`` bytes of text, ``LimitError`` is raised
-    instead of returning part of the tree.
-    """
-    root = document.catalog.get("PageLabels")
-    if not isinstance(root, Dictionary):
-        return []
-    ranges: dict[int, PageLabelRange] = {}
-    entries = text = 0
-    for node in _nodes(root):
-        nums = node.get("Nums")
-        if not isinstance(nums, Array):
+
+def _labeled(document: Document, label: str) -> list[int]:
+    """Search each range once, clipped to the pages of the same version."""
+    count, rows = _core.page_label_intervals(_unlocked(document))
+    matches: list[int] = []
+    for at, (start, style, prefix, first) in enumerate(rows):
+        if start >= count:
+            break
+        end = min(count, rows[at + 1][0]) if at + 1 < len(rows) else count
+        if style is None:
+            if label == prefix:
+                matches.extend(range(start, end))
             continue
-        for at in range(0, len(nums) - 1, 2):
-            entries += 1
-            if entries > _MAX_PAGE_LABEL_RANGES:
-                code: LimitCode = "page_label_ranges"
-                msg = f"the page label tree has more than {_MAX_PAGE_LABEL_RANGES} ranges"
-                raise LimitError(code, msg)
-            read = _range(nums[at], nums[at + 1])
-            if read is None:
-                continue
-            page_range, size = read
-            text += size
-            if text > _MAX_PAGE_LABEL_TEXT_SIZE:
-                msg = f"the page label tree's text is longer than {_MAX_PAGE_LABEL_TEXT_SIZE} bytes"
-                code = "page_label_text_size"
-                raise LimitError(code, msg)
-            ranges.setdefault(page_range.start, page_range)
-    return [ranges[start] for start in sorted(ranges)]
+        if not label.startswith(prefix):
+            continue
+        # Some PDF labels repeat a letter once per 26 or a Roman M per 1,000.
+        # Bound prospective formatting by the query even for a very large /St.
+        width = len(label) - len(prefix)
+        if style in ("A", "a"):
+            end = min(end, start + 26 * width - first + 1)
+        elif style in ("R", "r"):
+            end = min(end, start + 1000 * (width + 1) - first)
+        matches.extend(
+            index for index in range(start, end) if _format_label(index - start + first, style, prefix) == label
+        )
+    return matches
 
 
 def _validated(ranges: Iterable[PageLabelRange]) -> list[PageLabelRange]:

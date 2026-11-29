@@ -30,6 +30,7 @@ mod layout;
 mod objects;
 mod ocr;
 mod outline;
+mod page_labels;
 mod pages;
 mod pixmap;
 mod render;
@@ -139,6 +140,10 @@ mod _core {
     use super::outline::{
         outline_children, outline_entries, outline_item, outline_set_open, outline_set_style,
         outline_set_target, outline_set_title, outline_walk_counts, outline_write,
+    };
+    #[pymodule_export]
+    use super::page_labels::{
+        page_label_at, page_label_intervals, page_label_ranges, page_label_walk_count,
     };
     #[pymodule_export]
     use super::pages::{

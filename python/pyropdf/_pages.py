@@ -24,7 +24,7 @@ from pyropdf._images import (
 from pyropdf._interchange import _has_dparts, _prune_dparts_for_removed_pages
 from pyropdf._objects import _unlocked
 from pyropdf._page import Page
-from pyropdf._page_labels import _label, _read_page_labels
+from pyropdf._page_labels import _labeled
 from pyropdf._threads import (
     _has_catalog_threads,
     _prune_threads_for_removed_pages,
@@ -134,10 +134,7 @@ class Pages(Sequence[Page]):
             raise TypeError(msg)
         if not label:
             return []
-        ranges = _read_page_labels(self._document)
-        if not ranges:
-            return []
-        return [index for index in range(len(self)) if _label(ranges, index) == label]
+        return _labeled(self._document, label)
 
     @overload
     def __getitem__(self, index: int) -> Page: ...

@@ -56,6 +56,9 @@ pub struct _Document {
     /// The results of what an open transaction has written, kept apart as
     /// its page index is.
     draft_results: Memo<PageKey, PageResult>,
+    /// The page-label number tree, separately for committed and draft versions.
+    pub(crate) labels: Memo<(), pyropdf_store::pages::labels::LabelIndex>,
+    pub(crate) draft_labels: Memo<(), pyropdf_store::pages::labels::LabelIndex>,
     /// The named destinations, memoized by what indexing them read.
     pub(crate) destinations: Memo<(), NamedDestinations>,
     /// The named destinations of what an open transaction has written.
@@ -144,6 +147,8 @@ impl _Document {
             draft_pages: Memo::new(1),
             results: Memo::new(RESULT_CAPACITY),
             draft_results: Memo::new(RESULT_CAPACITY),
+            labels: Memo::new(1),
+            draft_labels: Memo::new(1),
             destinations: Memo::new(1),
             draft_destinations: Memo::new(1),
             outline: Memo::new(1),
@@ -224,6 +229,8 @@ impl _Document {
         self.draft_pages.clear();
         self.results.clear();
         self.draft_results.clear();
+        self.labels.clear();
+        self.draft_labels.clear();
         self.destinations.clear();
         self.draft_destinations.clear();
         self.outline.clear();

@@ -396,6 +396,8 @@ def test_every_python_limit_error_site_uses_a_registered_code() -> None:
         problems.extend(f"{label}: unregistered LimitError code {code!r}" for code in sorted(codes - registered))
         all_codes.update(codes)
     assert problems == []
+    # The four tree-read limits are raised by the native reader.
+    assert {"page_label_ranges", "page_label_text_size", "page_label_tree_depth", "page_label_tree_edges"} <= registered
     assert {
         "optional_content_count",
         "optional_content_expression",
@@ -403,10 +405,6 @@ def test_every_python_limit_error_site_uses_a_registered_code() -> None:
         "page_fonts_forms",
         "page_fonts_tree",
         "page_label_input_size",
-        "page_label_ranges",
-        "page_label_text_size",
-        "page_label_tree_depth",
-        "page_label_tree_edges",
     }.issubset(all_codes)
 
 
