@@ -72,6 +72,12 @@ impl PageContent {
         &self.operations
     }
 
+    /// Moves the parsed operations out of this page snapshot without copying rows.
+    #[must_use]
+    pub fn into_operations(self) -> Operations {
+        self.operations
+    }
+
     /// Returns the content streams in the order of the content.
     #[must_use]
     pub fn parts(&self) -> &[Part] {

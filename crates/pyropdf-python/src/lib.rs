@@ -73,7 +73,8 @@ mod _core {
     use super::check::{archival_colour, icc_problem, structural_check, xmp_profiles};
     #[pymodule_export]
     use super::content::{
-        decode_inline_image, page_operations, parse_operations, serialize_operations,
+        _ParsedOperations, decode_inline_image, page_operations, parse_operations,
+        serialize_operations,
     };
     #[pymodule_export]
     use super::content_walk::{

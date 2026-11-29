@@ -1,0 +1,118 @@
+{
+  "python": "3.11.18",
+  "platform": "macOS-27.2-arm64-arm-64bit",
+  "drawing_bytes": 56011,
+  "inline_bytes": 4194344,
+  "drawing_count": {
+    "times_ms": [
+      1.328,
+      1.09,
+      1.109,
+      1.098,
+      1.079
+    ],
+    "median_ms": 1.098,
+    "peaks_python_bytes": [
+      528,
+      528,
+      528
+    ],
+    "median_peak_python_bytes": 528
+  },
+  "drawing_first": {
+    "times_ms": [
+      1.149,
+      1.305,
+      1.178,
+      1.142,
+      1.144
+    ],
+    "median_ms": 1.149,
+    "peaks_python_bytes": [
+      2044,
+      2044,
+      2044
+    ],
+    "median_peak_python_bytes": 2044
+  },
+  "drawing_iterate": {
+    "times_ms": [
+      14.744,
+      14.78,
+      14.663,
+      14.747,
+      19.116
+    ],
+    "median_ms": 14.747,
+    "peaks_python_bytes": [
+      2106766,
+      2106766,
+      2106766
+    ],
+    "median_peak_python_bytes": 2106766
+  },
+  "drawing_roundtrip": {
+    "times_ms": [
+      1.282,
+      1.258,
+      1.258,
+      1.262,
+      1.262
+    ],
+    "median_ms": 1.262,
+    "peaks_python_bytes": [
+      56572,
+      56572,
+      56572
+    ],
+    "median_peak_python_bytes": 56572
+  },
+  "inline_count": {
+    "times_ms": [
+      0.151,
+      0.147,
+      0.146,
+      0.143,
+      0.143
+    ],
+    "median_ms": 0.146,
+    "peaks_python_bytes": [
+      440,
+      440,
+      440
+    ],
+    "median_peak_python_bytes": 440
+  },
+  "inline_first": {
+    "times_ms": [
+      0.239,
+      0.232,
+      0.225,
+      0.23,
+      0.344
+    ],
+    "median_ms": 0.232,
+    "peaks_python_bytes": [
+      4196578,
+      4196578,
+      4196578
+    ],
+    "median_peak_python_bytes": 4196578
+  },
+  "inline_roundtrip": {
+    "times_ms": [
+      0.511,
+      0.386,
+      0.364,
+      0.384,
+      0.395
+    ],
+    "median_ms": 0.386,
+    "peaks_python_bytes": [
+      4194817,
+      4194817,
+      4194817
+    ],
+    "median_peak_python_bytes": 4194817
+  }
+}

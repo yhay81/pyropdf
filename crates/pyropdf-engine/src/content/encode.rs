@@ -54,7 +54,7 @@ fn needs_separator(out: &[u8], first: u8, after_image: bool) -> bool {
             && !DELIMITERS.contains(&first))
 }
 
-fn append_chunk(
+pub(super) fn append_chunk(
     out: &mut BudgetVec<'_, u8>,
     chunk: &[u8],
     after_image: bool,

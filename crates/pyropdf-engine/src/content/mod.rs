@@ -177,15 +177,35 @@ impl Operations {
     /// Serializes these parsed operations and tail back to content-stream bytes
     /// under `budget`.
     pub fn to_bytes<'b>(&self, budget: &'b Budget) -> Result<BudgetVec<'b, u8>> {
-        let mut items = BudgetVec::new(budget);
-        items.try_reserve_exact(self.operations.len())?;
-        for operation in &self.operations {
-            items.try_push(ContentItem::Raw {
-                bytes: self.bytes(operation),
-                is_inline_image: operation.image.is_some(),
-            })?;
+        self.selected_bytes(0..self.len(), true, budget)
+    }
+
+    /// Writes a selection of parsed rows using the same separator rules as
+    /// authored rows. Slices omit the original tail, including full slices.
+    pub fn selected_bytes<'b>(
+        &self,
+        indices: impl Iterator<Item = usize>,
+        include_tail: bool,
+        budget: &'b Budget,
+    ) -> Result<BudgetVec<'b, u8>> {
+        budget.poll()?;
+        let mut out = BudgetVec::new(budget);
+        let mut previous_image = false;
+        for (count, index) in indices.enumerate() {
+            if count.is_multiple_of(POLL_INTERVAL) {
+                budget.poll()?;
+            }
+            let op = self
+                .operations
+                .get(index)
+                .ok_or_else(|| Error::malformed("operation index outside parsed content"))?;
+            encode::append_chunk(&mut out, self.bytes(op), previous_image, budget)?;
+            previous_image = op.image.is_some();
         }
-        serialize_operations(&items, self.tail(), budget)
+        if include_tail {
+            encode::append_chunk(&mut out, self.tail(), previous_image, budget)?;
+        }
+        Ok(out)
     }
 }
 
