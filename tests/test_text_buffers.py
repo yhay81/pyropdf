@@ -100,9 +100,14 @@ def test_a_page_without_text_has_no_rows_and_a_stale_page_refuses() -> None:
     assert len(chars) == 0
     assert list(chars) == []
     assert chars.column("text_offsets").tolist() == [0]
+    layout = page.layout(chars=True)
+    assert layout.blocks == ()
+    assert layout.chars == chars
     del document.pages[0]
     with pytest.raises(pyropdf.StalePageError):
         page.chars()
+    with pytest.raises(pyropdf.StalePageError):
+        page.layout(chars=True)
 
 
 class _ArrowSchema(ctypes.Structure):
@@ -239,3 +244,39 @@ def test_pyarrow_imports_the_chars_without_a_copy() -> None:
     assert table.field("text").to_pylist() == [char.text for char in records]
     assert table.field("operation").to_pylist() == [char.operation for char in records]
     assert pa.array(chars[10:20]).field("x0").to_pylist() == [char.bbox[0] for char in records[10:20]]
+
+
+def test_layout_creates_public_char_tuples_without_python_row_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
+    document = pyropdf.open(ASSETS / "f1040.pdf")
+    page = document.pages[0]
+    expected = tuple(page.chars())
+    assert expected
+    assert any(char.stream is not None for char in expected)
+
+    def unexpected(*_args: object) -> None:
+        pytest.fail("public layout converted a raw Python character row")
+
+    with monkeypatch.context() as context:
+        context.setattr("pyropdf._text._char", unexpected)
+        layout = page.layout(chars=True)
+        plain = page.layout(chars=False)
+    document.close()
+
+    assert plain.chars is None
+    assert all(span.chars == () for block in plain.blocks for line in block.lines for span in line.spans)
+    spans = [span for block in layout.blocks for line in block.lines for span in line.spans]
+    assert all(isinstance(span.chars, tuple) for span in spans)
+    assert tuple(char for span in spans for char in span.chars) == expected
+    assert layout.chars is not None
+    assert tuple(layout.chars) == expected
+
+
+def test_cached_layout_characters_still_observe_the_call_limits() -> None:
+    page = pyropdf.open(ASSETS / "f1040.pdf").pages[0]
+    assert page.layout(chars=True).blocks
+    with pytest.raises(pyropdf.LimitError) as glyphs:
+        page.layout(chars=True, max_glyphs=1)
+    assert glyphs.value.code == "text_glyph_count"
+    with pytest.raises(pyropdf.LimitError) as size:
+        page.layout(chars=True, max_size=1)
+    assert size.value.code == "text_size"

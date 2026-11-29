@@ -106,7 +106,7 @@ if TYPE_CHECKING:
     from pyropdf._operations import InlineImage, Operation
     from pyropdf._pixmap import Pixmap
     from pyropdf._targets import Target
-    from pyropdf._text import _CoreBlock, _TextOptions
+    from pyropdf._text import _CoreBlock, _RecordBlock, _TextOptions
 
 #: Elements that one ``Page.content()`` or ``Page.paths()`` reads by default (``content_element_count``).
 _DEFAULT_MAX_CONTENT_ELEMENTS = 262_144
@@ -1341,7 +1341,9 @@ class Page:
             exact_bboxes=exact_bboxes,
             styles=styles,
         )
-        return build_layout(*self._layout(options, chars=chars, max_glyphs=max_glyphs, max_size=max_size))
+        return build_layout(
+            *self._layout(options, chars=chars, max_glyphs=max_glyphs, max_size=max_size, record_chars=True)
+        )
 
     def chars(  # noqa: PLR0913 - the text options are all keyword-only
         self,
@@ -1395,9 +1397,37 @@ class Page:
         _warn_skipped(skipped)
         return Chars._from_columns(columns)  # noqa: SLF001 - package constructor.
 
+    @overload
     def _layout(
-        self, options: _TextOptions, *, chars: bool, max_glyphs: int | None, max_size: int | None
-    ) -> tuple[float, float, list[_CoreBlock], CharColumns | None]:
+        self,
+        options: _TextOptions,
+        *,
+        chars: bool,
+        max_glyphs: int | None,
+        max_size: int | None,
+        record_chars: Literal[False] = False,
+    ) -> tuple[float, float, list[_CoreBlock], CharColumns | None]: ...
+
+    @overload
+    def _layout(
+        self,
+        options: _TextOptions,
+        *,
+        chars: bool,
+        max_glyphs: int | None,
+        max_size: int | None,
+        record_chars: Literal[True],
+    ) -> tuple[float, float, list[_RecordBlock], CharColumns | None]: ...
+
+    def _layout(
+        self,
+        options: _TextOptions,
+        *,
+        chars: bool,
+        max_glyphs: int | None,
+        max_size: int | None,
+        record_chars: bool = False,
+    ) -> tuple[float, float, list[_CoreBlock] | list[_RecordBlock], CharColumns | None]:
         """Return the core's layout of the page and the columns of its chars, and warn of the glyphs it skipped."""
         try:
             width, height, blocks, skipped, columns = _core.page_layout(
@@ -1408,6 +1438,7 @@ class Page:
                 chars,
                 max_glyphs,
                 max_size,
+                record_chars,
             )
         except StaleObjectError as error:
             raise self._stale() from error

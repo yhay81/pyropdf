@@ -7,7 +7,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from html import escape
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, TypeVar, overload
 
 from pyropdf._content import _RENDER_MODES, Color, TextRenderMode
 from pyropdf._errors import PyropdfWarning
@@ -26,15 +26,20 @@ if TYPE_CHECKING:
     #: style is ``(color, render mode, clipped, ascender, descender,
     #: (underlined, struck out, superscript))``; a char is ``(text, bbox,
     #: origin, synthetic, (stream, operation) or None)``; a word is ``(bbox,
-    #: text)``; and a quad is four points.
+    #: text)``; and a quad is four points. Public layouts already carry each
+    #: span's finished tuple of Char records in place of the raw rows.
     _Box = tuple[float, float, float, float]
     _Pt = tuple[float, float]
     _CoreQuad = tuple[_Pt, _Pt, _Pt, _Pt]
     _CoreStyle = tuple[tuple[float, float, float, float] | None, int, bool, float, float, tuple[bool, bool, bool]]
     _CoreChar = tuple[str, _Box, _Pt, bool, tuple[int, int] | None]
-    _CoreSpan = tuple[_Box, tuple[str, list[_CoreChar]], float, _Pt, str, int, _CoreStyle, _CoreQuad]
-    _CoreLine = tuple[_Box, list[_CoreSpan], list[tuple[_Box, str]], _Pt, int, _CoreQuad]
-    _CoreBlock = tuple[_Box, list[_CoreLine]]
+    _SpanRows = TypeVar("_SpanRows", list[_CoreChar], tuple["Char", ...])
+    _SpanRow = tuple[_Box, tuple[str, _SpanRows], float, _Pt, str, int, _CoreStyle, _CoreQuad]
+    _LineRow = tuple[_Box, list[_SpanRow[_SpanRows]], list[tuple[_Box, str]], _Pt, int, _CoreQuad]
+    _BlockRow = tuple[_Box, list[_LineRow[_SpanRows]]]
+    _CoreLine = _LineRow[list[_CoreChar]]
+    _CoreBlock = _BlockRow[list[_CoreChar]]
+    _RecordBlock = _BlockRow[tuple["Char", ...]]
 
 Unmapped: TypeAlias = Literal["skip", "replacement", "glyph_id", "type3_char_code"]
 Unmapped.__doc__ = """What text extraction makes of a glyph without Unicode: ``"skip"`` leaves it
@@ -710,7 +715,7 @@ def build_words(blocks: Sequence[_CoreBlock]) -> list[Word]:
 
 
 def build_layout(
-    width: float, height: float, blocks: Sequence[_CoreBlock], columns: CharColumns | None = None
+    width: float, height: float, blocks: Sequence[_BlockRow[_SpanRows]], columns: CharColumns | None = None
 ) -> Layout:
     """Build :meth:`Page.layout` from the core's layout and the columns of its chars, if any.
 
@@ -730,7 +735,7 @@ def _build_block(bbox: Sequence[float], lines: list[Line]) -> Block:
     return Block(text="\n".join(line.text for line in lines), bbox=_rect(bbox), lines=tuple(lines))
 
 
-def _build_line(line: _CoreLine, colors: dict[tuple[float, float, float, float], Color]) -> Line:
+def _build_line(line: _LineRow[_SpanRows], colors: dict[tuple[float, float, float, float], Color]) -> Line:
     """Build one :class:`Line` with its spans."""
     bbox, spans, words, direction, writing_mode, quad = line
     return Line(
@@ -745,7 +750,7 @@ def _build_line(line: _CoreLine, colors: dict[tuple[float, float, float, float],
 
 def _build_span(  # noqa: PLR0913, PLR0917 - unpacks one core span tuple.
     bbox: Sequence[float],
-    content: tuple[str, list[_CoreChar]],
+    content: tuple[str, list[_CoreChar] | tuple[Char, ...]],
     size: float,
     origin: Sequence[float],
     font: str,
@@ -755,11 +760,8 @@ def _build_span(  # noqa: PLR0913, PLR0917 - unpacks one core span tuple.
     colors: dict[tuple[float, float, float, float], Color],
 ) -> Span:
     """Build one :class:`Span` from its text and, when asked for, its glyphs."""
-    text, glyphs = content
-    chars = tuple(
-        _char(char, _rect(char_bbox), _point(char_origin), synthetic, source)
-        for char, char_bbox, char_origin, synthetic, source in glyphs
-    )
+    text, rows = content
+    chars = rows if isinstance(rows, tuple) else tuple(_row_char(row) for row in rows)
     components, render_mode, is_clipped, ascender, descender, (is_underlined, is_struck, is_superscript) = style
     if components is None:
         color = None
