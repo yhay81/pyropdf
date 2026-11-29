@@ -148,7 +148,8 @@ mod _core {
     };
     #[pymodule_export]
     use super::pixmap::{
-        DeviceCurve, Pixmap, device_curve, pixmap_png, recolor_samples, render_page, render_pages,
+        DeviceCurve, Pixmap, device_curve, inline_color_codes, pixmap_png, recolor_inline_image,
+        recolor_samples, render_page, render_pages,
     };
     #[pymodule_export]
     use super::render::render_page_svg;

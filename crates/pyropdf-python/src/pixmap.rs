@@ -1329,6 +1329,94 @@ pub(crate) fn device_curve(
     })?
 }
 
+/// Returns actually used palette indices or tint codes, in encounter order.
+#[pyfunction]
+pub(crate) fn inline_color_codes<'py>(
+    py: Python<'py>,
+    operation: &crate::history::OperationBudget,
+    data: &[u8],
+    pixels: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    crate::errors::boundary(|| {
+        operation.ensure_active()?;
+        let samples = data
+            .get(..pixels)
+            .ok_or_else(|| PyValueError::new_err("short inline image"))?;
+        let codes = py
+            .detach(|| pixel_ops::inline::used_codes(samples, &operation.operation))
+            .map_err(|e| limit_error(&e))?;
+        Ok(PyBytes::new(py, &codes))
+    })?
+}
+
+/// Converts inline samples under the enclosing recoloring operation, then deflates them.
+#[pyfunction]
+#[pyo3(signature = (operation, data, pixels, source, target, palette, black, removal, /))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "input, shape, resolved color space, target and active device curves"
+)]
+pub(crate) fn recolor_inline_image<'py>(
+    py: Python<'py>,
+    operation: &crate::history::OperationBudget,
+    data: &[u8],
+    pixels: usize,
+    source: &str,
+    target: &str,
+    palette: Option<&[u8]>,
+    black: Option<&DeviceCurve>,
+    removal: Option<&DeviceCurve>,
+) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    crate::errors::boundary(|| {
+        use pixel_ops::inline::{GraySum, InlineConversion, InlineSource};
+        operation.ensure_active()?;
+        let budget = &operation.operation;
+        let parse = |name: &str| {
+            Colorspace::parse(name)
+                .ok_or_else(|| PyValueError::new_err("unknown inline color space"))
+        };
+        let conversion = InlineConversion {
+            source: match palette {
+                Some(table) => InlineSource::Palette(table),
+                None => InlineSource::Device(parse(source)?),
+            },
+            target: parse(target)?,
+            black: black.map(|f| &f.0),
+            removal: removal.map(|f| &f.0),
+            gray_sum: if py.version_info() >= (3, 12) {
+                GraySum::Compensated
+            } else {
+                GraySum::Sequential
+            },
+        };
+        let output = py.detach(|| -> PyResult<_> {
+            let Some(raw) = conversion
+                .samples(data, pixels, budget)
+                .map_err(|e| limit_error(&e))?
+            else {
+                return Ok(None);
+            };
+            let compressed = pyropdf_store::save::deflate(&raw, 6, usize::MAX, budget)
+                .map_err(|e| store_error(&e))?
+                .ok_or_else(|| {
+                    PyValueError::new_err("could not deflate recolored inline samples")
+                })?;
+            Ok(Some(compressed))
+        })?;
+        let Some(output) = output else {
+            return Ok(None);
+        };
+        // deflate leaves its Vec capacity charged. Transfer that reservation to
+        // the exact-sized Python bytes after accounting for the transient copy.
+        budget
+            .charge(LimitCode::MemorySize, output.len() as u64)
+            .map_err(|e| limit_error(&e))?;
+        let result = PyBytes::new(py, &output);
+        budget.release(LimitCode::MemorySize, output.capacity() as u64);
+        Ok(Some(result))
+    })?
+}
+
 /// Returns the colors of `pixmap` without its alpha, as the samples of an
 /// image in 1 (gray), 3 (RGB), or 4 (CMYK) `components` (`page.recolor`),
 /// or as a JPEG at `quality` when it is given, for gray or RGB.

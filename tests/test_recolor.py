@@ -642,3 +642,63 @@ def test_appearance_uses_its_own_resources_and_initial_graphics_state() -> None:
             [0, 0, 0, 0.5],
             [0.5, 0.5, 0.5, 0],
         ]
+
+
+def _inline_pdf(space: str, data: bytes, width: int, *, resources: str = "") -> bytes:
+    content = f"BI /W {width} /H 1 /BPC 8 /CS {space} /F /Fl ID ".encode() + zlib.compress(data) + b"\nEI"
+    return pages_pdf(content.decode("latin-1"), resources=resources)
+
+
+def _inline_output(source: bytes, target: pyropdf.RecolorTarget) -> bytes:
+    with pyropdf.open(source) as doc:
+        assert doc.recolor(target).images == 1
+        (result,) = doc.pages[0].operations
+        assert isinstance(result, pyropdf.InlineImage)
+        return zlib.decompress(result.data)
+
+
+def test_inline_gray_matches_python_rounding_at_half_boundaries() -> None:
+    # Runtime sum changed to compensated summation in CPython 3.12.
+    samples = [(1, 23, 50), (1, 29, 177), (255, 254, 255)]
+    samples.extend((v, 255 - v, v // 2) for v in range(256))
+    expected = bytes(
+        round(255 * sum(w * (c / 255) for c, w in zip(pixel, (0.299, 0.587, 0.114), strict=True))) for pixel in samples
+    )
+    data = bytes(c for pixel in samples for c in pixel)
+    assert _inline_output(_inline_pdf("/RGB", data, len(samples)), "gray") == expected
+
+
+def test_inline_cmyk_and_used_separation_tints_keep_rewrite_arithmetic() -> None:
+    assert _inline_output(_inline_pdf("/CMYK", bytes((64, 32, 255, 128)), 1), "rgb") == bytes((63, 95, 0))
+    # Only the used tint is evaluated. Zero raised to a negative exponent is undefined.
+    resources = (
+        "/ColorSpace << /Spot [/Separation /Ink /DeviceRGB "
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [0.25 0.5 0] /N -1 >>] >>"
+    )
+    assert (
+        _inline_output(_inline_pdf("/Spot", bytes((255, 255)), 2, resources=resources), "rgb")
+        == bytes((64, 128, 0)) * 2
+    )
+
+
+def test_inline_palette_refuses_only_an_index_the_image_uses() -> None:
+    space = "[/I /RGB 1 <FF0000>]"
+    assert _inline_output(_inline_pdf(space, bytes((0,)), 1), "gray") == bytes((76,))
+    data = _inline_pdf(space, bytes((0, 1)), 2)
+    with pyropdf.open(data) as doc:
+        original = doc.pages[0].operations
+        report = doc.recolor("gray")
+        assert report.images == 0
+        assert [entry.kind for entry in report.unconverted] == ["image"]
+        assert doc.pages[0].operations == original
+
+
+def test_inline_output_memory_refusal_is_atomic() -> None:
+    source = _inline_pdf("/G", bytes(100_000), 100_000)
+    limits = pyropdf.DocumentLimits(max_memory_size=350_000)
+    with pyropdf.open(source, limits=limits) as doc:
+        original = doc.pages[0].operations
+        with pytest.raises(pyropdf.LimitError) as refused:
+            doc.recolor("cmyk")
+        assert refused.value.code == "memory_size"
+        assert doc.pages[0].operations == original

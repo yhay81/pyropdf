@@ -8,6 +8,7 @@ mod encode;
 pub mod fax;
 pub mod headers;
 pub mod images;
+pub mod inline;
 pub mod jpx;
 mod ops;
 pub mod samples;

@@ -25,7 +25,6 @@ DeviceN, and what cannot be read are left as they are and reported.
 from __future__ import annotations
 
 import struct
-import zlib
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
@@ -792,29 +791,41 @@ class _Recoloring:
         ):
             self.report("image", f"inline image in {space.detail}")
             return image
-        out = bytearray()
-        colors: dict[bytes, bytes] = {}
-        step = space.components
-        for at in range(0, width * height * step, step):
-            if at % (step * 1024) == 0:
-                self.budget.poll()
-            sample = data[at : at + step]
-            color = colors.get(sample)
-            if color is None:
-                # An Indexed sample is an index; another space's is a component of 0 to 1.
-                values = tuple(sample) if space.lookup else tuple(byte / 255 for byte in sample)
-                converted = space.convert(values, self.target, black)
-                if converted is None:
-                    kind = "conversion" if black != _DEFAULT_BLACK and space.base_family == "rgb" else "image"
-                    self.report(kind, f"inline image in {space.detail}")
-                    return image
-                color = bytes(round(value * 255) for value in converted)
-                colors[sample] = color
-            out += color
+        out = self._inline_samples(space, black, data, width * height)
+        if out is None:
+            kind = "conversion" if black != _DEFAULT_BLACK and space.base_family == "rgb" else "image"
+            self.report(kind, f"inline image in {space.detail}")
+            return image
         self.images += 1
         dictionary = {"W": width, "H": height, "BPC": 8, "CS": Name(_INLINE_SPACES[self.target]), "F": Name("Fl")}
         dictionary.update({key: value for key, value in entries.items() if key in ("I", "Interpolate", "Intent")})
-        return InlineImage(dictionary, zlib.compress(bytes(out)))
+        return InlineImage(dictionary, out)
+
+    def _inline_samples(self, space: _Space, black: _Black, data: bytes, pixels: int) -> bytes | None:
+        family = space.base_family
+        if family is None:
+            return None
+        active = black if family == "rgb" and self.target == "cmyk" else _DEFAULT_BLACK
+        palette = None
+        if space.base is not None:
+            # Resolve at most 256 used tint or palette codes with the same PDF
+            # color rules as vector painting. Unused invalid entries do not matter.
+            width = _COMPONENTS[self.target]
+            table = bytearray(256 * width)
+            for code in _core.inline_color_codes(self.budget, data, pixels):
+                value = code if space.lookup else code / 255
+                color = space.convert((value,), self.target, black)
+                if color is None:
+                    return None
+                at = code * width
+                table[at : at + width] = bytes(round(component * 255) for component in color)
+            palette = bytes(table)
+            active = _DEFAULT_BLACK  # The target palette already includes device curves.
+        if active.bg is False or active.ucr is False:
+            return None
+        return _core.recolor_inline_image(
+            self.budget, data, pixels, family, self.target, palette, active.bg, active.ucr
+        )
 
     def write(self, edits: list[_PageEdit]) -> None:
         """Add the new objects and point the pages at them, in one transaction."""
