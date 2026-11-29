@@ -1,15 +1,19 @@
 //! The core of `Signer` and `doc.sign`: the PAdES signatures of
 //! `pyropdf_engine::sign`, whose callbacks call into Python.
 
+mod ranges;
+pub use ranges::{_SignatureFile, _SignedRanges, document_file};
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use pyo3::IntoPyObjectExt as _;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyByteArray, PyBytes, PyMemoryView};
 use pyropdf_engine::sign::der::Encode;
 use pyropdf_engine::sign::{self, Chain, DigestAlgorithm, Error, Failure, Key};
+use pyropdf_store::budget::{Budget, LimitCode};
 use pyropdf_store::save;
 use pyropdf_store::value::{Bytes, Reference};
 use pyropdf_store::version::Document;
@@ -20,6 +24,7 @@ use crate::history::{begin_transaction, outside_transaction};
 
 fn sign_error(error: Error) -> PyErr {
     match error {
+        Error::Limit(error) => crate::errors::limit_error(&error),
         Error::Placeholder(message) => PdfError::new_err(message),
         other => PyValueError::new_err(other.to_string()),
     }
@@ -240,37 +245,44 @@ pub fn sign_document(
     timestamper: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyBytes>> {
     crate::errors::boundary(|| {
-        signed_revision(py, document, signature, reserve, "signed", |data| {
-            let result = py.detach(|| {
-                let sign_value = |attributes: &[u8]| -> PyResult<Vec<u8>> {
-                    match &signer.source {
-                        Source::Key(key) => key
-                            .sign_with_digest(attributes, signer.chain.digest())
-                            .map_err(sign_error),
-                        Source::Callback(callable) => Python::attach(|py| {
-                            let value = callable.call1(py, (PyBytes::new(py, attributes),))?;
-                            returned(value.bind(py), "the signer's callback")
-                        }),
-                    }
-                };
-                let stamp = timestamper.as_ref().map(|callable| {
-                    move |digest: &[u8], algorithm: DigestAlgorithm| {
-                        Python::attach(|py| {
-                            let value =
-                                callable.call1(py, (PyBytes::new(py, digest), algorithm.name()))?;
-                            returned(value.bind(py), "the timestamper")
-                        })
-                    }
+        signed_revision(
+            py,
+            document,
+            signature,
+            reserve,
+            "signed",
+            |data, budget| {
+                let result = py.detach(|| {
+                    let sign_value = |attributes: &[u8]| -> PyResult<Vec<u8>> {
+                        match &signer.source {
+                            Source::Key(key) => key
+                                .sign_with_digest(attributes, signer.chain.digest())
+                                .map_err(sign_error),
+                            Source::Callback(callable) => Python::attach(|py| {
+                                let value = callable.call1(py, (PyBytes::new(py, attributes),))?;
+                                returned(value.bind(py), "the signer's callback")
+                            }),
+                        }
+                    };
+                    let stamp = timestamper.as_ref().map(|callable| {
+                        move |digest: &[u8], algorithm: DigestAlgorithm| {
+                            Python::attach(|py| {
+                                let value = callable
+                                    .call1(py, (PyBytes::new(py, digest), algorithm.name()))?;
+                                returned(value.bind(py), "the timestamper")
+                            })
+                        }
+                    });
+                    sign::sign(data, reserve, &signer.chain, budget, sign_value, stamp)
                 });
-                sign::sign(data, reserve, &signer.chain, sign_value, stamp)
-            });
-            match result {
-                Ok(()) => {}
-                Err(Failure::Sign(error)) => return Err(sign_error(error)),
-                Err(Failure::Callback(error)) => return Err(error),
-            }
-            Ok(())
-        })
+                match result {
+                    Ok(()) => {}
+                    Err(Failure::Sign(error)) => return Err(sign_error(error)),
+                    Err(Failure::Callback(error)) => return Err(error),
+                }
+                Ok(())
+            },
+        )
     })?
 }
 
@@ -282,20 +294,66 @@ pub fn timestamp_document(
     signature: u32,
     reserve: usize,
     stamp: Py<PyAny>,
+    digest: &str,
 ) -> PyResult<Py<PyBytes>> {
     crate::errors::boundary(|| {
-        signed_revision(py, document, signature, reserve, "timestamped", |data| {
-            let token = stamp.call1(py, (PyBytes::new(py, data),))?;
-            let result = token.cast_bound::<PyBytes>(py)?.as_bytes();
-            if result.len() != data.len() {
-                return Err(PdfError::new_err(
-                    "the timestamp changed the reserved PDF length",
-                ));
-            }
-            data.copy_from_slice(result);
-            Ok(())
-        })
+        let algorithm = DigestAlgorithm::named(digest).ok_or_else(|| {
+            PyValueError::new_err(format!("unsupported timestamp digest {digest}"))
+        })?;
+        signed_revision(
+            py,
+            document,
+            signature,
+            reserve,
+            "timestamped",
+            |data, budget| {
+                py.detach(|| {
+                    sign::timestamp(data, reserve, algorithm, budget, |imprint, algorithm| {
+                        Python::attach(|py| {
+                            let result =
+                                stamp.call1(py, (PyBytes::new(py, imprint), algorithm.name()))?;
+                            timestamp_token(result.bind(py), budget)
+                        })
+                    })
+                    .map_err(|failure| match failure {
+                        Failure::Sign(error) => sign_error(error),
+                        Failure::Callback(error) => error,
+                    })
+                })
+            },
+        )
     })?
+}
+
+/// Copy a supported TSA buffer after accounting for its byte size.
+fn timestamp_token(value: &Bound<'_, PyAny>, budget: &Budget) -> PyResult<Vec<u8>> {
+    let charge = |size| {
+        budget
+            .charge(LimitCode::MemorySize, size)
+            .map_err(|error| crate::errors::limit_error(&error))
+    };
+    if let Ok(bytes) = value.cast::<PyBytes>() {
+        charge(bytes.as_bytes().len() as u64)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the token is charged before copying"
+        )]
+        return Ok(bytes.as_bytes().to_vec());
+    }
+    if value.is_instance_of::<PyByteArray>() || value.is_instance_of::<PyMemoryView>() {
+        // Retain a buffer export so another thread cannot resize a bytearray after measuring it.
+        let view = PyMemoryView::from(value)?;
+        let size: u64 = view.getattr("nbytes")?.extract()?;
+        charge(size.saturating_mul(2))?;
+        let encoded = value.py().get_type::<PyBytes>().call1((view,))?;
+        let token = returned(&encoded, "the timestamper");
+        budget.release(LimitCode::MemorySize, size);
+        return token;
+    }
+    Err(PyTypeError::new_err(format!(
+        "the timestamper must return bytes: {}",
+        value.get_type().name()?
+    )))
 }
 
 fn signed_revision(
@@ -304,7 +362,7 @@ fn signed_revision(
     signature: u32,
     reserve: usize,
     operation: &'static str,
-    complete: impl FnOnce(&mut [u8]) -> PyResult<()>,
+    complete: impl FnOnce(&mut [u8], &Budget) -> PyResult<()>,
 ) -> PyResult<Py<PyBytes>> {
     if !document.in_outermost_transaction() {
         return Err(PdfError::new_err(
@@ -328,14 +386,14 @@ fn signed_revision(
     })?;
     let range = if mac.is_some() {
         Some(
-            sign::Placeholder::find(&data, reserve)
+            py.detach(|| sign::Placeholder::find_checked(&data, reserve, Some(&budget)))
                 .map_err(sign_error)?
                 .byte_range(data.len()),
         )
     } else {
         None
     };
-    complete(&mut data)?;
+    complete(&mut data, &budget)?;
     if let (Some(mac), Some([_, start, end, _])) = (mac, range) {
         py.detach(|| mac.attach(&mut data, start, end, &budget))
             .map_err(|e| store_error(&e))?;
@@ -510,76 +568,5 @@ pub fn certificate_read<'py>(
 pub fn verify_ecdsa(key: &[u8], prehash: &[u8], signature: &[u8]) -> PyResult<bool> {
     crate::errors::boundary(|| {
         sign::verify::verify_ecdsa(key, prehash, signature).map_err(sign_error)
-    })?
-}
-
-/// The bytes of a file, its origin, and each revision's end and the
-/// objects that its cross-reference sections list.
-type FileData<'py> = (Bound<'py, PyBytes>, usize, Vec<(Option<usize>, Vec<u32>)>);
-
-/// Returns the bytes of the opened file, where its offsets count from, and
-/// where each of its revisions ends, with the objects that it lists, oldest
-/// first; `None` for a document not read from a file or one whose index
-/// was rebuilt.
-#[pyfunction]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "one result per revision and index listing, whose growth the store charged when opening"
-)]
-pub fn document_file<'py>(
-    py: Python<'py>,
-    document: &_Document,
-) -> PyResult<Option<FileData<'py>>> {
-    crate::errors::boundary(|| {
-        let version = document.reading()?;
-        let opened = version.opened();
-        let Some(index) = opened.base().file() else {
-            return Ok(None);
-        };
-        if index.is_repaired() {
-            return Ok(None);
-        }
-        let ends = index
-            .revisions()
-            .iter()
-            .map(|revision| {
-                let numbers = revision
-                    .sections()
-                    .iter()
-                    .flat_map(|section| section.listings().iter().map(|(number, _)| *number))
-                    .collect();
-                (revision.end(), numbers)
-            })
-            .collect();
-        Ok(Some((
-            PyBytes::new(py, index.bytes()),
-            index.origin(),
-            ends,
-        )))
-    })?
-}
-
-/// Classifies modifications in revisions after `revision` of `document`'s
-/// opened file using pyHanko's default modification levels.
-#[pyfunction]
-pub fn signature_modifications(
-    py: Python<'_>,
-    document: &_Document,
-    revision: usize,
-) -> PyResult<&'static str> {
-    crate::errors::boundary(|| {
-        let version = document.reading()?;
-        let budget = document.budget();
-        py.detach(|| {
-            pyropdf_engine::changes::classify_signature_modifications(
-                &version.opened(),
-                revision,
-                &budget,
-            )
-            .map_err(|error| match error {
-                pyropdf_engine::changes::Error::Store(e) => store_error(&e),
-                pyropdf_engine::changes::Error::Pdf(message) => PdfError::new_err(message),
-            })
-        })
     })?
 }

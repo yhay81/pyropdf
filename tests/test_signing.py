@@ -868,3 +868,82 @@ def test_seed_allows_the_digest_fixed_by_the_signature_mechanism(pki: Pki, curve
     doc.form["Approval"].obj["SV"] = {"Ff": 64, "DigestMethod": [pyropdf.Name("SHA3-384")]}
     doc.sign("Approval", _extended_signer(pki, curve, digest))
     assert doc.signatures[0].verify([pki.root.public_bytes(DER)])
+
+
+@pytest.mark.parametrize(("curve", "digest"), [("ed25519", "sha512"), ("ed448", "shake256")])
+def test_verify_pure_eddsa_without_signed_attributes(pki: Pki, curve: str, digest: str) -> None:
+    """A raw-message verifier must receive the two ranges in their original order."""
+    with _document() as doc:
+        data = doc.sign("Approval", _extended_signer(pki, curve, digest))
+        _, first, second, length = doc.signatures[0].byte_range
+    cms_data = cms.ContentInfo.load(bytes.fromhex(data[first + 1 : second - 1].decode("ascii")))
+    info = cms_data["content"]["signer_infos"][0]
+    del info["signed_attrs"]
+    if curve == "ed448":
+        # RFC 8419 uses id-shake256 without parameters for a direct signature.
+        direct_digest = {"algorithm": "2.16.840.1.101.3.4.2.12", "parameters": None}
+        info["digest_algorithm"] = direct_digest
+        cms_data["content"]["digest_algorithms"] = [direct_digest]
+    info["signature"] = pki.signers[curve][0].sign(data[:first] + data[second : second + length])
+    body = cms_data.dump().hex().encode("ascii")
+    resigned = data[: first + 1] + body.ljust(second - first - 2, b"0") + data[second - 1 :]
+    with pyropdf.open(resigned) as doc:
+        assert doc.signatures[0].verify([pki.root.public_bytes(DER)])
+
+
+@pytest.mark.parametrize("legacy", ["sha1", "sha224"])
+def test_verify_runtime_legacy_digest_over_signed_ranges(pki: Pki, legacy: str) -> None:
+    """Legacy data hashes keep the OpenSSL algorithms available before migration."""
+    import hashlib  # noqa: PLC0415
+
+    if legacy == "sha224":
+        # CMS exposes this hash by OID; its availability is local to hashlib.
+        try:
+            hashlib.new("2.16.840.1.101.3.4.2.4")
+        except ValueError:
+            pytest.skip("the runtime's hashlib does not resolve the SHA-224 OID")
+
+    with _document() as doc:
+        data = doc.sign("Approval", _pem_signer(pki))
+        _, first, second, length = doc.signatures[0].byte_range
+    cms_data = cms.ContentInfo.load(bytes.fromhex(data[first + 1 : second - 1].decode("ascii")))
+    signed = cms_data["content"]
+    info = signed["signer_infos"][0]
+    info["digest_algorithm"] = {"algorithm": legacy}
+    signed["digest_algorithms"] = [{"algorithm": legacy}]
+    for attr in info["signed_attrs"]:
+        if attr["type"].native == "message_digest":
+            attr["values"] = [hashlib.new(legacy, data[:first] + data[second : second + length]).digest()]
+    attributes = cms.CMSAttributes(info["signed_attrs"]).dump()
+    info["signature"] = pki.signers["p256"][0].sign(attributes, ec.ECDSA(hashes.SHA256()))
+    body = cms_data.dump().hex().encode("ascii")
+    resigned = data[: first + 1] + body.ljust(second - first - 2, b"0") + data[second - 1 :]
+    with pyropdf.open(resigned) as doc:
+        assert doc.signatures[0].verify([pki.root.public_bytes(DER)])
+
+
+def test_listing_and_verification_keep_the_original_pdf_out_of_python(pki: Pki) -> None:
+    import tracemalloc  # noqa: PLC0415
+
+    if tracemalloc.is_tracing():
+        pytest.skip("the test measures allocations in an isolated tracer")
+    padding = 4 << 20
+    with _document() as doc:
+        xref = doc.objects.add_stream(b"X" * padding, filter=None)
+        doc.catalog["AttachmentData"] = doc.objects[xref]
+        unsigned = doc.to_bytes()
+    with pyropdf.open(unsigned) as doc:
+        signed = doc.sign("Approval", _pem_signer(pki))
+    assert len(signed) > padding
+    with pyropdf.open(signed) as doc:
+        tracemalloc.start()
+        try:
+            [signature] = doc.signatures
+            verdict = signature.verify()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert verdict.intact
+        assert verdict.valid
+        # Allow small CMS, certificate and Python result allocations. One PDF copy alone exceeds the threshold.
+        assert peak < padding // 2

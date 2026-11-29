@@ -44,6 +44,8 @@ p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pem
 # Encrypted PKCS#8 keys and the PBES2 bags of PKCS#12, and the HMAC of a
 # PKCS#12 file's MAC.
 pkcs8 = { version = "0.11.0", features = ["encryption", "pem"] }
+# The same byte search as hayro-syntax, used for bounded signature placeholder scans.
+memchr = "2.8.3"
 sha2 = "0.11.1"
 sha3 = { version = "0.11.0", default-features = false }
 hmac = "0.13.0"

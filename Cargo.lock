@@ -1370,6 +1370,7 @@ dependencies = [
  "hmac",
  "j2k-native",
  "jpeg-encoder",
+ "memchr",
  "p256",
  "p384",
  "pdf-base14-metrics",
