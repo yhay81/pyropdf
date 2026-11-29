@@ -1328,3 +1328,76 @@ def test_adding_many_attachments_splits_leaves_at_64_pairs_without_defects() -> 
     assert len(doc.attachments) == 70
     assert doc.attachments["file-069.txt"].read() == b"payload-69"
     assert pyropdf.open(doc.to_bytes()).check().defects == ()
+
+
+def test_attachment_index_reuses_one_walk_and_keeps_the_original_slots() -> None:
+    from pyropdf import _core  # noqa: PLC0415 - private memo diagnostics.
+
+    pdf = build_raw_pdf(
+        {
+            1: "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 4 0 R >> >>",
+            2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
+            4: "<< /Kids [5 0 R << /Names [(x) null (b) 7 0 R] >> 4 0 R] >>",
+            5: "<< /Limits [(wrong) (limits)] /Names 6 0 R >>",
+            6: "[(z) 7 0 R <FEFF0078> << /F (second spelling) >> (x) << /F (first) >> /bad 5 (odd)]",
+            7: "<< /F (shared) /EF << /F 8 0 R >> >>",
+            8: b"<< /Filter /DCTDecode /Length 1 >>\nstream\n!\nendstream",
+        }
+    )
+    with pyropdf.open(pdf) as doc:
+        core = doc._core()  # noqa: SLF001
+        assert _core.catalog_index_computations(core) == 0
+        assert [(k, a.filename) for k, a in doc.attachments.items()] == [
+            ("b", "shared"),
+            ("x", "first"),
+            ("z", "shared"),
+            ("x", "first"),
+        ]
+        held = doc.attachments["x"]
+        assert "\udfff" not in doc.attachments
+        assert _core.catalog_index_computations(core) == 1
+        # Editing the payload dictionary also proves that indexing never recorded a read of it.
+        doc.objects[8]["Subtype"] = pyropdf.Name("PDF")
+        assert doc.attachments["z"].filename == "shared"
+        assert _core.catalog_index_computations(core) == 1
+        with pytest.raises(pyropdf.PdfError, match="failed to decode attachment"):
+            doc.attachments["z"].read()
+
+        with doc.transaction("replace inline file"):
+            doc.objects[6][5] = {"F": "replacement"}
+            assert doc.attachments["x"].filename == "replacement"
+            with pytest.raises(pyropdf.StaleObjectError):
+                _ = held.filename
+        doc.history.undo()
+        assert held.filename == "first"
+        doc.history.redo()
+        with pytest.raises(pyropdf.StaleObjectError):
+            _ = held.filename
+
+
+def test_attachment_memo_hit_observes_cancellation() -> None:
+    token = pyropdf.CancellationToken()
+    with pyropdf.open(_shared_stream_pdf(), limits=pyropdf.DocumentLimits(cancellation=token)) as doc:
+        files = doc.attachments
+        assert len(files) > 0
+        token.cancel()
+        with pytest.raises(pyropdf.LimitError) as exc:
+            len(files)
+        assert exc.value.code == "cancelled"
+
+
+def test_locked_catalog_indexes_refuse_reads_until_unlock() -> None:
+    password = "catalog-index-test"  # noqa: S105 - synthetic fixture.
+    with pyropdf.open(_shared_stream_pdf()) as original:
+        original.named_pages["first"] = 0
+        data = original.to_bytes(encryption=pyropdf.Encryption(user_password=password))
+    with pyropdf.open(data) as doc:
+        files, pages = doc.attachments, doc.named_pages
+        with pytest.raises(pyropdf.EncryptedDocumentError, match="unlock"):
+            len(files)
+        with pytest.raises(pyropdf.EncryptedDocumentError, match="unlock"):
+            _ = pages["first"]
+        doc.unlock(password)
+        assert list(files)
+        assert pages["first"] == doc.pages[0]

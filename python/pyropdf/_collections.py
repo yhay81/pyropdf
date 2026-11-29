@@ -15,7 +15,18 @@ from pyropdf import _core
 from pyropdf._content import Color
 from pyropdf._errors import LimitError, MalformedPdfError, StalePageError
 from pyropdf._metadata import _require_version, pdf_date
-from pyropdf._objects import Array, Dictionary, Name, Real, Stream, String, _catalog, _encode_text_string, _Handle
+from pyropdf._objects import (
+    Array,
+    Dictionary,
+    Name,
+    Real,
+    Stream,
+    String,
+    _catalog,
+    _encode_text_string,
+    _Handle,
+    _unlocked,
+)
 
 if TYPE_CHECKING:
     from pyropdf._document import Document
@@ -1266,72 +1277,20 @@ class _NamedPageEntry(NamedTuple):
     page_pair: tuple[int, int]
 
 
-def _pages_tree_root(document: Document) -> Dictionary | None:
-    names = _catalog(document).get("Names")
-    if not _is_dict(names):
-        return None
-    root = cast("Dictionary", names).get("Pages")
-    return cast("Dictionary", root) if _is_dict(root) else None
-
-
 def _has_named_pages(document: Document) -> bool:
     """Return whether ``Catalog['Names']['Pages']`` is present."""
     names = _catalog(document).get("Names")
     return _is_dict(names) and "Pages" in cast("Dictionary", names)
 
 
-def _scan_named_page_pairs(
-    core: _core._Document,
-    raw_names: object,
-    unique: dict[bytes, _NamedPageEntry],
-    scanned: int,
-) -> int:
-    if not isinstance(raw_names, Array):
-        return scanned
-    items = list(raw_names)
-    for key_obj, val_obj in zip(items[::2], items[1::2], strict=False):
-        if not isinstance(key_obj, String):
-            continue
-        scanned += 1
-        if scanned > _MAX_TREE_ENTRIES:
-            code = "object_count"
-            msg = f"the Pages name tree exceeds the {_MAX_TREE_ENTRIES}-entry safety limit"
-            raise LimitError(code, msg)
-        target_pair = _dict_id(val_obj)
-        if target_pair is not None and _core.page_index(core, target_pair[0], target_pair[1]) is not None:
-            raw_key = bytes(key_obj)
-            unique.setdefault(raw_key, _NamedPageEntry(raw_key, key_obj.text, target_pair))
-    return scanned
+def _named_page_index(document: Document) -> _core._CatalogIndex:
+    return _core.catalog_index(_unlocked(document), named_pages=True)
 
 
 def _walk_named_pages(document: Document) -> list[_NamedPageEntry]:
-    """Walk ``Catalog['Names']['Pages']`` iteratively up to 32 levels and 4,096 entries."""
-    root = _pages_tree_root(document)
-    if root is None:
-        return []
-    core = document._core()  # noqa: SLF001
-    seen: set[tuple[int, int]] = set()
-    stack: list[tuple[object, int]] = [(root, 1)]
-    unique: dict[bytes, _NamedPageEntry] = {}
-    scanned = 0
-    while stack:
-        node, depth = stack.pop()
-        if not _is_dict(node):
-            continue
-        nd = cast("Dictionary", node)
-        if (pair := _dict_id(nd)) is not None:
-            if pair in seen:
-                continue
-            seen.add(pair)
-        if depth > _MAX_TREE_DEPTH:
-            code = "object_depth"
-            msg = f"the Pages name tree exceeds the {_MAX_TREE_DEPTH}-level safety limit"
-            raise LimitError(code, msg)
-        scanned = _scan_named_page_pairs(core, nd.get("Names"), unique, scanned)
-        raw_kids = nd.get("Kids")
-        if isinstance(raw_kids, Array):
-            stack.extend((kid, depth + 1) for kid in reversed(list(raw_kids)))
-    return [unique[k] for k in sorted(unique)]
+    """Materialize every raw key and page identity for a tree rewrite."""
+    index = _named_page_index(document)
+    return [_NamedPageEntry(*index.page_entry(at)) for at in range(len(index))]
 
 
 def _collect_name_tree_xrefs(root: object) -> list[int]:
@@ -1503,20 +1462,21 @@ class NamedPages(MutableMapping[str, "Page"]):
         checked = _validate_page_name(name, allow_empty=True)
         self._document._ensure_open()  # noqa: SLF001
         page_type = _page_cls()
-        for entry in _walk_named_pages(self._document):
-            if entry.name == checked:
-                return page_type(self._document, entry.page_pair[0], entry.page_pair[1])
-        raise KeyError(name)
+        index = _named_page_index(self._document)
+        at = index.find(checked.encode("utf-8", "surrogatepass"))
+        if at is None:
+            raise KeyError(name)
+        return page_type(self._document, *index.page(at))
 
     def __iter__(self) -> Iterator[str]:
         """Iterate named-page keys in tree order."""
         self._document._ensure_open()  # noqa: SLF001
-        return iter([entry.name for entry in _walk_named_pages(self._document)])
+        return iter(_named_page_index(self._document).keys())
 
     def __len__(self) -> int:
         """Return the number of named pages."""
         self._document._ensure_open()  # noqa: SLF001
-        return len(_walk_named_pages(self._document))
+        return len(_named_page_index(self._document))
 
     def __contains__(self, name: object) -> bool:
         """Return whether ``name`` names a live page of the document."""
@@ -1524,7 +1484,7 @@ class NamedPages(MutableMapping[str, "Page"]):
             return False
         checked = _validate_page_name(name, allow_empty=True)
         self._document._ensure_open()  # noqa: SLF001
-        return any(entry.name == checked for entry in _walk_named_pages(self._document))
+        return _named_page_index(self._document).find(checked.encode("utf-8", "surrogatepass")) is not None
 
     def __setitem__(self, name: str, page: Page | int) -> None:
         """Bind ``name`` to ``page`` (a :class:`Page` or zero-based page index) in one transaction."""
