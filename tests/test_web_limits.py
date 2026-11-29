@@ -436,6 +436,7 @@ def test_image_header_and_sample_helpers_enforce_document_budget() -> None:
         core = doc._core()  # noqa: SLF001
         for call in (
             lambda: _core.jpeg_frame(jpeg, core),
+            lambda: _core.image_placement(png, core),
             lambda: _core.jpx_size(jp2, core),
             lambda: _core.jp2_exif(jp2, core),
             lambda: _core.encoded_image_size(png, core),
@@ -452,6 +453,7 @@ def test_image_header_and_sample_helpers_enforce_document_budget() -> None:
         core = doc._core()  # noqa: SLF001
         for call in (
             lambda: _core.jpeg_frame(jpeg, core),
+            lambda: _core.image_placement(png, core),
             lambda: _core.jpx_size(jp2, core),
             lambda: _core.jp2_exif(jp2, core),
             lambda: _core.encoded_image_size(png, core),

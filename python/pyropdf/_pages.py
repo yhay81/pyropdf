@@ -7,19 +7,14 @@ import math
 import os
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, overload
 
 from pyropdf import _core
 from pyropdf._collections import _has_named_pages, _prune_named_pages_for_removed_pages
 from pyropdf._errors import LimitError
 from pyropdf._geometry import Matrix
 from pyropdf._images import (
-    _J2K_SIGNATURE,
-    _JP2_SIGNATURE,
-    _PNG_SIGNATURE,
     _effective_limit,
-    _encoded_image_size,
-    _jp2_exif_bytes,
     _open_cbz_archive,
     _read_bounded_stream,
     _read_cbz_member,
@@ -57,8 +52,6 @@ _MIN_PAGE_ENTRY_LIMIT = 4096
 #: The resolution of an image that records none, as ``Pixmap.from_bytes`` reads it.
 _DEFAULT_DPI = 96.0
 _POINTS_PER_INCH = 72.0
-_CM_PER_INCH = 2.54
-_METRES_PER_INCH = 0.0254
 #: The most frames that one call reads from a multi-frame image.
 _MAX_FRAMES = 4096
 #: The most pixels in any single decoded Pillow frame (matching Rust decode_png::MAX_PIXELS).
@@ -67,11 +60,8 @@ _MAX_DECODED_PIXELS = 64_000_000
 _MAX_FRAME_PIXELS = 256_000_000
 #: The most bytes of encoded image data that one call reads.
 _MAX_IMAGE_INPUT = 268_435_456
-#: The Exif tags of orientation, resolution, and its unit, and the units that the unit tag names.
+#: Orientation tag used when Pillow supplies the frame metadata.
 _EXIF_ORIENTATION = 0x0112
-_EXIF_X_RESOLUTION, _EXIF_Y_RESOLUTION, _EXIF_RESOLUTION_UNIT = 0x011A, 0x011B, 0x0128
-_EXIF_UNITS = {2: 1.0, 3: _CM_PER_INCH}
-_EXIF_MAX_ORIENTATION = 8
 _TRANSPOSED_ORIENTATIONS = frozenset({5, 6, 7, 8})
 
 
@@ -450,23 +440,10 @@ class Pages(Sequence[Page]):
         start: int | None,
     ) -> None:
         """Decode or pass through encoded image bytes and append pages under ``state``."""
-        if data.startswith(b"\xff\xd8\xff"):
-            width, height = _require_encoded_size(data)
+        placement = _core.image_placement(data, self._document._core())  # noqa: SLF001
+        if placement is not None:
+            width, height, found, orientation = placement
             state.charge_frame(width, height)
-            found, orientation = _jpeg_info(data)
-            self._append_frame_page(data, found, orientation, state, pages, start=start)
-            return
-        if data.startswith(_PNG_SIGNATURE):
-            width, height = _require_encoded_size(data)
-            state.charge_frame(width, height)
-            found, orientation = _png_info(data)
-            self._append_frame_page(data, found, orientation, state, pages, start=start)
-            return
-        if data.startswith((_JP2_SIGNATURE, _J2K_SIGNATURE)):
-            width, height = _require_encoded_size(data)
-            state.charge_frame(width, height)
-            exif = _jp2_exif_bytes(data)
-            found, orientation = _exif_info(exif) if exif is not None else (None, 1)
             self._append_frame_page(data, found, orientation, state, pages, start=start)
             return
         for frame_data, found, orientation in _pillow_frames(data, state):
@@ -752,15 +729,6 @@ def _draw_oriented_image(
         canvas.image((0, 0, raw_w, raw_h), xref, keep_aspect=False)
 
 
-def _require_encoded_size(data: bytes) -> tuple[int, int]:
-    """Return ``(width, height)`` for JPEG, JPEG 2000, or PNG bytes."""
-    size = _encoded_image_size(data)
-    if size is None:
-        msg = "the image data has no readable dimensions"
-        raise ValueError(msg)
-    return size
-
-
 def _read_image_input(
     source: str | os.PathLike[str] | bytes | bytearray | memoryview,
     budget: _core._OperationBudget,
@@ -797,112 +765,6 @@ def _image_input_error(limit: int | None = None) -> LimitError:
     effective = _MAX_IMAGE_INPUT if limit is None else limit
     msg = f"the image data is larger than {effective} bytes"
     return LimitError("image_input_size", msg)
-
-
-def _jpeg_info(data: bytes) -> tuple[tuple[float, float] | None, int]:
-    """Return a JPEG's resolution (JFIF density, else Exif) and its Exif orientation (1–8)."""
-    jfif_dpi: tuple[float, float] | None = None
-    exif_dpi: tuple[float, float] | None = None
-    orientation = 1
-    found_exif = False
-    at = 2
-    # Each segment before the scan is fill bytes, a marker, a length, and a
-    # body; the markers of RST and TEM have neither (ISO/IEC 10918-1 B.1.1).
-    while at < len(data) and data[at] == 0xFF:  # noqa: PLR2004 - a marker's prefix
-        while at < len(data) and data[at] == 0xFF:  # noqa: PLR2004 - fill bytes
-            at += 1
-        if at >= len(data) or data[at] in (0xDA, 0xD9):
-            break
-        marker = data[at]
-        at += 1
-        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # noqa: PLR2004 - TEM, RST
-            continue
-        length = int.from_bytes(data[at : at + 2])
-        if length < 2:  # noqa: PLR2004 - length includes its own 2 bytes
-            break
-        body = data[at + 2 : at + length]
-        if marker == 0xE0 and body[:5] == b"JFIF\x00" and len(body) >= 12 and jfif_dpi is None:  # noqa: PLR2004
-            unit, x, y = body[7], int.from_bytes(body[8:10]), int.from_bytes(body[10:12])
-            if x and y and unit in (1, 2):
-                scale = 1.0 if unit == 1 else _CM_PER_INCH
-                jfif_dpi = (x * scale, y * scale)
-        elif marker == 0xE1 and body[:6] == b"Exif\x00\x00" and not found_exif:  # noqa: PLR2004 - APP1
-            exif_dpi, orientation = _exif_info(body[6:])
-            found_exif = True
-        at += length
-    return jfif_dpi or exif_dpi, orientation
-
-
-def _exif_info(tiff: bytes) -> tuple[tuple[float, float] | None, int]:
-    """Return the resolution and orientation (1–8) from the first image directory of Exif TIFF data."""
-    orders: dict[bytes, Literal["little", "big"]] = {b"II": "little", b"MM": "big"}
-    order = orders.get(tiff[:2])
-    if order is None:
-        return None, 1
-
-    def number(at: int, size: int) -> int:
-        field = tiff[at : at + size]
-        return int.from_bytes(field, order) if len(field) == size else 0
-
-    directory = number(4, 4)
-    found: dict[int, float] = {}
-    orientation = 1
-    entry_count = min(number(directory, 2), (len(tiff) - directory - 2) // 12) if directory + 2 <= len(tiff) else 0
-    entries = range(directory + 2, directory + 2 + 12 * entry_count, 12)
-    for entry in entries:
-        tag, kind = number(entry, 2), number(entry + 2, 2)
-        if tag in (_EXIF_X_RESOLUTION, _EXIF_Y_RESOLUTION) and kind == 5:  # noqa: PLR2004 - RATIONAL
-            at = number(entry + 8, 4)
-            numerator, denominator = number(at, 4), number(at + 4, 4)
-            found[tag] = numerator / denominator if denominator else 0.0
-        elif tag == _EXIF_RESOLUTION_UNIT and kind == 3:  # noqa: PLR2004 - SHORT
-            found[tag] = number(entry + 8, 2)
-        elif tag == _EXIF_ORIENTATION and kind == 3:  # noqa: PLR2004 - SHORT
-            value = number(entry + 8, 2)
-            if 1 <= value <= _EXIF_MAX_ORIENTATION:
-                orientation = value
-    x, y = found.get(_EXIF_X_RESOLUTION), found.get(_EXIF_Y_RESOLUTION)
-    scale = _EXIF_UNITS.get(int(found.get(_EXIF_RESOLUTION_UNIT, 2)))
-    dpi = (x * scale, y * scale) if x and y and scale else None
-    return dpi, orientation
-
-
-def _png_info(data: bytes) -> tuple[tuple[float, float] | None, int]:
-    """Return a PNG's resolution (``pHYs``, else ``eXIf``) and its Exif orientation (1–8)."""
-    phys_dpi: tuple[float, float] | None = None
-    exif_dpi: tuple[float, float] | None = None
-    orientation = 1
-    found_exif = False
-    at = len(_PNG_SIGNATURE)
-    while at + 12 <= len(data):
-        length = int.from_bytes(data[at : at + 4])
-        if at + 12 + length > len(data):
-            break
-        kind = data[at + 4 : at + 8]
-        body = data[at + 8 : at + 8 + length]
-        if kind == b"pHYs" and len(body) == 9 and body[8] == 1 and phys_dpi is None:  # noqa: PLR2004
-            x, y = int.from_bytes(body[:4]), int.from_bytes(body[4:8])
-            if x and y:
-                phys_dpi = (_png_resolution(x), _png_resolution(y))
-        elif kind == b"eXIf" and not found_exif:
-            exif_dpi, orientation = _exif_info(body)
-            found_exif = True
-        elif kind == b"IEND":
-            break
-        at += 12 + length
-    return phys_dpi or exif_dpi, orientation
-
-
-def _png_resolution(pixels_per_metre: int) -> float:
-    """Return the resolution in inches of ``pixels_per_metre``, rounded to one decimal when that stores the same.
-
-    Whole pixels per metre miss most resolutions in inches by a little: 72
-    dpi is stored as 2835, 72.009 dpi. A low resolution keeps its exact
-    value, since its nearest tenth stores another number.
-    """
-    exact = pixels_per_metre * _METRES_PER_INCH
-    rounded = round(exact, 1)
-    return rounded if round(rounded / _METRES_PER_INCH) == pixels_per_metre else exact
 
 
 def _valid_dpi(value: object) -> tuple[float, float] | None:

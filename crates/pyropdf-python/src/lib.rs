@@ -114,9 +114,9 @@ mod _core {
     };
     #[pymodule_export]
     use super::images::{
-        decode_png, encode_jpeg_samples, encoded_image_size, image_samples, image_stored, jp2_exif,
-        jpeg_frame, jpx_size, nearest_image_samples, pack_image_samples, page_image,
-        thumbnail_image, unmatte_image_samples, unpack_image_samples,
+        decode_png, encode_jpeg_samples, encoded_image_size, image_placement, image_samples,
+        image_stored, jp2_exif, jpeg_frame, jpx_size, nearest_image_samples, pack_image_samples,
+        page_image, thumbnail_image, unmatte_image_samples, unpack_image_samples,
     };
     #[pymodule_export]
     use super::items::{cluster_path_boxes, page_content, page_paths};

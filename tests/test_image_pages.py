@@ -687,23 +687,22 @@ def _jp2_box(box_type: bytes, payload: bytes) -> bytes:
     return struct.pack(">I4s", 8 + len(payload), box_type) + payload
 
 
-def _make_exif_orientation(orientation: int, x_dpi: int = 72, y_dpi: int = 72) -> bytes:
-    """Build a minimal big-endian Exif TIFF block with XResolution, YResolution, ResolutionUnit, Orientation."""
+def _make_exif_orientation(
+    orientation: int, x_dpi: int = 72, y_dpi: int = 72, *, endian: str = ">", unit: int = 2
+) -> bytes:
+    """Build a TIFF directory with XResolution, YResolution, ResolutionUnit, and Orientation."""
     # Header (8B) + IFD count (2B) + 4 entries (48B) + next IFD (4B) = 62B; rationals at 62 and 70.
-    entries = b"".join(
-        [
-            struct.pack(">HHII", 0x0112, 3, 1, orientation << 16),
-            struct.pack(">HHII", 0x011A, 5, 1, 62),
-            struct.pack(">HHII", 0x011B, 5, 1, 70),
-            struct.pack(">HHII", 0x0128, 3, 1, 2 << 16),
-        ]
-    )
-    return (
-        b"MM\x00*\x00\x00\x00\x08"
-        + struct.pack(">H", 4)
-        + entries
-        + b"\x00\x00\x00\x00"
-        + struct.pack(">IIII", x_dpi, 1, y_dpi, 1)
+    return b"".join(
+        (
+            b"MM" if endian == ">" else b"II",
+            struct.pack(f"{endian}HIH", 42, 8, 4),
+            struct.pack(f"{endian}HHIH2x", 0x0112, 3, 1, orientation),
+            struct.pack(f"{endian}HHII", 0x011A, 5, 1, 62),
+            struct.pack(f"{endian}HHII", 0x011B, 5, 1, 70),
+            struct.pack(f"{endian}HHIH2x", 0x0128, 3, 1, unit),
+            bytes(4),
+            struct.pack(f"{endian}IIII", x_dpi, 1, y_dpi, 1),
+        )
     )
 
 
@@ -763,3 +762,56 @@ def test_new_from_image_hardening_dpi_exif_jp2_zero_jpeg_pillow_limits_and_locke
             locked.pages.new_from_image(jpeg)
         with pytest.raises(pyropdf.EncryptedDocumentError):
             locked.pages.new_from_cbz(_make_cbz([("01.jpg", jpeg)]))
+
+
+def test_jpeg_exif_after_the_frame_keeps_jfif_density_and_orientation() -> None:
+    jpeg = _encoded(_asymmetric_image(), "JPEG", quality=95, dpi=(100, 200))
+    scan = jpeg.index(b"\xff\xda")
+    assert jpeg.index(b"\xff\xc0") < scan
+    exif = b"Exif\0\0" + _make_exif_orientation(6, 75, 150)
+    segment = b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif
+    jpeg = jpeg[:scan] + segment + jpeg[scan:]
+    with pyropdf.Document() as doc:
+        (page,) = doc.pages.new_from_image(jpeg)
+        assert tuple(page.rect) == pytest.approx((0, 0, 20 * 72 / 200, 40 * 72 / 100))
+        (overridden,) = doc.pages.new_from_image(jpeg, dpi=(72, 72))
+        assert tuple(overridden.rect) == (0, 0, 20, 40)
+
+
+def test_png_placement_reads_exif_after_idat_and_keeps_first_metadata() -> None:
+    png = _encoded(_asymmetric_image(), "PNG", dpi=(100, 200))
+    exif = _make_exif_orientation(6, 75, 150)
+    # A valid eXIf may follow the IDAT. Its DPI yields to pHYs on either side.
+    chunk = struct.pack(">I", len(exif)) + b"eXIf" + exif + struct.pack(">I", zlib.crc32(b"eXIf" + exif))
+    assert png[-8:-4] == b"IEND"
+    png = png[:-12] + chunk + png[-12:]
+    with pyropdf.Document() as doc:
+        (page,) = doc.pages.new_from_image(png)
+        assert tuple(page.rect) == pytest.approx((0, 0, 20 * 72 / 200, 40 * 72 / 100))
+        # A malformed first eXIf keeps the default orientation; a second
+        # eXIf must not replace it. The existing pHYs still supplies DPI.
+        (fallback,) = doc.pages.new_from_image(_with_png_exif(png, b"II*\0\xff\xff\xff\xff"))
+        assert tuple(fallback.rect) == pytest.approx((0, 0, 40 * 72 / 100, 20 * 72 / 200))
+
+
+def test_jpeg_with_a_stuffed_zero_in_its_header_keeps_legacy_density_fallback() -> None:
+    jpeg = _encoded(_image(), "JPEG", dpi=(72, 72))
+    # The frame is still usable; the damaged density header falls back to 96 DPI.
+    jpeg = jpeg[:2] + b"\xff\x00" + jpeg[2:]
+    (page,) = pyropdf.Document().pages.new_from_image(jpeg)
+    assert tuple(page.rect) == (0, 0, 30, 15)
+
+
+@pytest.mark.parametrize("endian", ["<", ">"])
+def test_exif_centimetres_invalid_unit_and_zero_denominator(endian: str) -> None:
+    png = _encoded(_image(), "PNG")
+    exif = _make_exif_orientation(6, 100, 200, endian=endian, unit=3)
+    with pyropdf.Document() as doc:
+        sources = (
+            _with_png_exif(png, exif),
+            _with_png_exif(png, exif[:-4] + bytes(4)),
+            _with_png_exif(png, _make_exif_orientation(6, 100, 200, endian=endian, unit=1)),
+        )
+        cm, bad_ratio, bad_unit = doc.pages.new_from_images(sources)
+        assert tuple(cm.rect) == pytest.approx((0, 0, 20 * 72 / 508, 40 * 72 / 254))
+        assert tuple(bad_ratio.rect) == tuple(bad_unit.rect) == (0, 0, 15, 30)
