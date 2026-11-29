@@ -156,7 +156,7 @@ The embedded files of a document, keyed by name, as `doc.attachments` returns th
 
 Iterate this live view for the sorted names, index it for an
 `Attachment`, `add` a file, and `del` one. The
-`/EmbeddedFiles` name tree is read within its bounds on every access.
+`/EmbeddedFiles` name tree is indexed in raw key order for the current document version.
 
 ### `__getitem__`
 
