@@ -765,6 +765,17 @@ def test_hybrid_ocr_aligns_on_rotated_cropped_and_user_unit_pages(ocr_engine: py
     assert [word.text for word in scaled.words()].count("Scaled") == 1
 
 
+@pytest.mark.parametrize("name", ["bill-hr815.pdf", "usrguide.pdf"])
+def test_hybrid_ocr_skips_text_pages_without_python_content(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("hybrid OCR built public content records or rendered a text-only page")
+
+    monkeypatch.setattr(pyropdf.Page, "content", unexpected)
+    monkeypatch.setattr(pyropdf.Page, "pixmap", unexpected)
+    with pyropdf.open(ASSETS / name) as doc:
+        assert doc.pages[0].ocr(mode="hybrid") == []
+
+
 def test_hybrid_ocr_coalesces_many_images_and_enforces_document_limits(
     model_paths: Any,  # noqa: ANN401
     monkeypatch: pytest.MonkeyPatch,

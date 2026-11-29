@@ -132,7 +132,7 @@ mod _core {
     };
     #[pymodule_export]
     use super::ocr::{
-        _OcrEngine, filter_hybrid_ocr_words, insert_ocr_layer, plan_hybrid_ocr_regions,
+        _HybridText, _OcrEngine, filter_hybrid_ocr_words, hybrid_ocr_page, insert_ocr_layer,
     };
     #[pymodule_export]
     use super::outline::{

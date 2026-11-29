@@ -7,13 +7,235 @@
 
 use pyropdf_store::budget::{Budget, BudgetVec};
 
-use super::{Candidate, Error, sort_candidates};
+use super::{Candidate, Error, LAYER_BASE_FONT, sort_candidates};
+use crate::extract::{
+    ContentItem, Contexts, GlyphsTuple, PageContent, PaintTuple, RENDER_FILL, RENDER_INVISIBLE,
+    RENDER_STROKE,
+};
 
 /// One display-space rectangle `(x0, y0, x1, y1)` in points.
 pub type DisplayRect = (f64, f64, f64, f64);
 
 /// One recognized word in full-page display space: `(x0, y0, x1, y1, text, confidence)`.
 pub type DisplayOcrWord = (f64, f64, f64, f64, String, f64);
+
+/// The bounded regions that need recognition and the native text boxes used to
+/// remove duplicates from either recognized or caller-supplied words.
+pub struct HybridPage {
+    pub regions: Vec<DisplayRect>,
+    pub native_text: Vec<DisplayRect>,
+}
+
+/// Reads the same interpreted, clipped content as the public content API.
+/// External words need only the native text boxes, without planning a render.
+pub fn analyze_hybrid_page(
+    content: &PageContent,
+    bounds: DisplayRect,
+    plan_regions: bool,
+    budget: &Budget,
+) -> Result<HybridPage, Error> {
+    let mut images = BudgetVec::new(budget);
+    if plan_regions {
+        for (step, item) in content.items.iter().enumerate() {
+            poll_step(step, budget)?;
+            if let ContentItem::Image(image) = item {
+                let state = image.8.0 as usize;
+                if group_opacity(&content.contexts, state, budget)? > 0.0
+                    && let Some(bbox) = clip_box(&content.contexts, state, bounds, image.7, budget)?
+                {
+                    images.try_push(bbox)?;
+                }
+            }
+        }
+        // A text-only page needs neither coverage nor deduplication storage for recognition.
+        if images.is_empty() {
+            budget.poll()?;
+            return Ok(HybridPage {
+                regions: Vec::new(),
+                native_text: Vec::new(),
+            });
+        }
+    }
+    let mut coverage = BudgetVec::new(budget);
+    let mut native_text = BudgetVec::new(budget);
+    for (step, item) in content.items.iter().enumerate() {
+        poll_step(step, budget)?;
+        if let ContentItem::Text(run) = item
+            && let Some((bbox, covers_image)) =
+                classify_run(content, run, bounds, plan_regions, budget)?
+        {
+            native_text.try_push(bbox)?;
+            if covers_image {
+                coverage.try_push(bbox)?;
+            }
+        }
+    }
+    let regions = if images.is_empty() {
+        Vec::new()
+    } else {
+        plan_hybrid_regions(&images, &coverage, bounds, budget)?
+    };
+    budget.poll()?;
+    Ok(HybridPage {
+        regions,
+        native_text: native_text.into_vec(),
+    })
+}
+
+fn classify_run(
+    content: &PageContent,
+    run: &crate::extract::TextRunTuple,
+    bounds: DisplayRect,
+    plan_regions: bool,
+    budget: &Budget,
+) -> Result<Option<(DisplayRect, bool)>, Error> {
+    let (glyphs, font, mode, fill, stroke, bbox, context, _, _) = run;
+    if !has_text(glyphs, budget)? {
+        return Ok(None);
+    }
+    let state = context.0 as usize;
+    let fill = fill.as_ref().is_some_and(visible_paint);
+    let stroke = stroke
+        .as_ref()
+        .is_some_and(|stroke| visible_paint(&stroke.0));
+    let visible = group_opacity(&content.contexts, state, budget)? > 0.0
+        && match *mode {
+            RENDER_INVISIBLE => false,
+            RENDER_FILL => fill,
+            RENDER_STROKE => stroke,
+            _ => fill || stroke,
+        };
+    let previous_layer =
+        *mode == RENDER_INVISIBLE && content.fonts[*font as usize].0 == LAYER_BASE_FONT;
+    if !(visible || previous_layer) {
+        return Ok(None);
+    }
+    let Some(bbox) = run_box(*bbox, glyphs, budget)? else {
+        return Ok(None);
+    };
+    let Some(bbox) = clip_box(&content.contexts, state, bounds, bbox, budget)? else {
+        return Ok(None);
+    };
+    let mut covers_image = plan_regions && visible;
+    if covers_image {
+        for (step, &index) in content.contexts.states[state].2.iter().enumerate() {
+            poll_step(step, budget)?;
+            if content.contexts.marks[index as usize].0 == "Artifact" {
+                covers_image = false;
+                break;
+            }
+        }
+    }
+    Ok(Some((bbox, covers_image)))
+}
+
+// Content limits count glyphs and graphics state, but one item may contain many of either.
+fn poll_step(step: usize, budget: &Budget) -> Result<(), Error> {
+    if step.is_multiple_of(256) {
+        budget.poll()?;
+    }
+    Ok(())
+}
+
+fn has_text(glyphs: &GlyphsTuple, budget: &Budget) -> Result<bool, Error> {
+    for (index, text) in glyphs.1.iter().enumerate() {
+        poll_step(index, budget)?;
+        if let Some(text) = text {
+            for (offset, ch) in text.chars().enumerate() {
+                if offset != 0 {
+                    poll_step(offset, budget)?;
+                }
+                // Python str.strip() also recognizes these four information separators.
+                if !ch.is_whitespace() && !matches!(ch, '\u{1c}'..='\u{1f}') {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn group_opacity(contexts: &Contexts, state: usize, budget: &Budget) -> Result<f64, Error> {
+    let mut opacity = 1.0;
+    for (step, &index) in contexts.states[state].1.iter().enumerate() {
+        poll_step(step, budget)?;
+        opacity *= contexts.groups[index as usize].0;
+    }
+    Ok(opacity)
+}
+
+fn visible_paint(paint: &PaintTuple) -> bool {
+    // Text paints contain no path-pattern identity. Their last component is opacity.
+    paint.1.last().is_some_and(|&alpha| alpha > 0.0)
+}
+
+fn clip_box(
+    contexts: &Contexts,
+    state: usize,
+    bounds: DisplayRect,
+    bbox: DisplayRect,
+    budget: &Budget,
+) -> Result<Option<DisplayRect>, Error> {
+    let mut clipped =
+        Rect2::from_tuple(bounds).and_then(|bounds| bounds.intersect(Rect2::from_tuple(bbox)?));
+    for (step, &index) in contexts.states[state].0.iter().enumerate() {
+        poll_step(step, budget)?;
+        let Some(current) = clipped else {
+            break;
+        };
+        clipped = Rect2::from_tuple(contexts.clips[index as usize].3)
+            .and_then(|clip| current.intersect(clip));
+    }
+    Ok(clipped.map(Rect2::to_tuple))
+}
+
+/// Runs without outline bounds use the glyph advance and an 80% ascent/20% descent.
+fn run_box(
+    bbox: DisplayRect,
+    glyphs: &GlyphsTuple,
+    budget: &Budget,
+) -> Result<Option<DisplayRect>, Error> {
+    if bbox.2 > bbox.0 && bbox.3 > bbox.1 {
+        return Ok(Some(bbox));
+    }
+    let matrices = glyphs.2.as_chunks::<6>().0;
+    let Some(&[_, _, c, d, _, _]) = matrices.first() else {
+        return Ok(None);
+    };
+    let size = c.hypot(d);
+    if !size.is_finite() || size <= 0.0 {
+        return Ok(None);
+    }
+    let mut bounds = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for (step, (&[a, b, c, d, e, f], advance)) in matrices.iter().zip(&glyphs.3).enumerate() {
+        poll_step(step, budget)?;
+        let advance = advance.unwrap_or(0.0);
+        let length = a.hypot(b);
+        let (bx, by) = if length > 0.0 {
+            (a / length * advance, b / length * advance)
+        } else {
+            (advance, 0.0)
+        };
+        for (dx, dy) in [(0.0, 0.0), (bx, by)] {
+            for scale in [0.8, -0.2] {
+                let x = e + dx + c * scale;
+                let y = f + dy + d * scale;
+                bounds = (
+                    bounds.0.min(x),
+                    bounds.1.min(y),
+                    bounds.2.max(x),
+                    bounds.3.max(y),
+                );
+            }
+        }
+    }
+    Ok(Rect2::from_tuple(bounds).map(Rect2::to_tuple))
+}
 
 /// Maximum number of render-and-recognize regions planned for a single page.
 pub const MAX_HYBRID_REGIONS: usize = 32;
@@ -551,6 +773,57 @@ mod tests {
     use super::*;
     use pyropdf_store::budget::LimitCode;
     use std::time::Duration;
+
+    #[test]
+    fn glyph_metrics_supply_a_box_for_a_run_without_outlines() {
+        let glyphs = (
+            vec![None],
+            vec![Some(String::from("Λ"))],
+            vec![10.0, 0.0, 0.0, -10.0, 20.0, 30.0],
+            vec![Some(7.0)],
+            vec![None],
+        );
+        assert_eq!(
+            run_box((20.0, 30.0, 27.0, 30.0), &glyphs, &Budget::default()).unwrap(),
+            Some((20.0, 22.0, 27.0, 32.0))
+        );
+    }
+
+    #[test]
+    fn image_boxes_are_budgeted_before_the_planner() {
+        let bbox = (0.0, 0.0, 20.0, 20.0);
+        let image = (
+            1,
+            (8, 8, 8, 1, "DeviceGray".into()),
+            false,
+            0,
+            64,
+            (72, 72),
+            [20.0, 0.0, 0.0, 20.0, 0.0, 0.0],
+            bbox,
+            (0, 0, None),
+            None,
+            None,
+        );
+        let content = PageContent {
+            items: vec![ContentItem::Image(Box::new(image))],
+            paths: Default::default(),
+            fonts: vec![],
+            contexts: std::sync::Arc::new(Contexts {
+                clips: vec![],
+                groups: vec![],
+                marks: vec![],
+                states: vec![(vec![], vec![], vec![])],
+            }),
+        };
+        let budget = Budget::default().with_limit(LimitCode::MemorySize, Some(0));
+        assert!(matches!(analyze_hybrid_page(&content, bbox, true, &budget),
+            Err(Error::Limit(refusal)) if refusal.code() == LimitCode::MemorySize));
+        // When the caller supplies words, no image planning or image-box allocation is needed.
+        let analysis = analyze_hybrid_page(&content, bbox, false, &budget).unwrap();
+        assert!(analysis.native_text.is_empty());
+        assert!(analysis.regions.is_empty());
+    }
 
     #[test]
     fn strip_sliced_scan_coalesces_into_one_region() {

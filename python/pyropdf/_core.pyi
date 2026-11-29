@@ -261,17 +261,22 @@ def insert_ocr_layer(
     rotation: int,
     /,
 ) -> bool: ...
-def plan_hybrid_ocr_regions(
-    document: _Document,
-    images: list[tuple[float, float, float, float]],
-    coverage_text: list[tuple[float, float, float, float]],
+
+class _HybridText:
+    def __len__(self) -> int: ...
+
+def hybrid_ocr_page(
+    source: _Document | _PageSnapshot,
+    page: tuple[int, int],
     bounds: tuple[float, float, float, float],
+    plan_regions: bool,
+    max_elements: int,
     /,
-) -> list[tuple[float, float, float, float]]: ...
+) -> tuple[list[tuple[float, float, float, float]], _HybridText]: ...
 def filter_hybrid_ocr_words(
     document: _Document,
     words: list[tuple[float, float, float, float, str, float]],
-    native_boxes: list[tuple[float, float, float, float]],
+    native_boxes: _HybridText,
     rotation: int,
     page_size: tuple[float, float],
     deduplicate_words: bool,

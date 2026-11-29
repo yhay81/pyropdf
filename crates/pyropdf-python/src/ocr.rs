@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use pyo3::exceptions::{PyFileNotFoundError, PyValueError};
 use pyo3::prelude::*;
 use pyropdf_engine::ocr::{
-    DisplayOcrWord, DisplayRect, Engine, Error, LayerWord, OcrTuple, Options, filter_hybrid_words,
-    layer, plan_hybrid_regions,
+    DisplayOcrWord, DisplayRect, Engine, Error, LAYER_BASE_FONT, LayerWord, OcrTuple, Options,
+    analyze_hybrid_page, filter_hybrid_words, layer,
 };
 use pyropdf_store::budget::{Budget, BudgetVec, DocumentLimits, LimitCode};
 use pyropdf_store::pages::PageIndex;
@@ -18,14 +18,12 @@ use pyropdf_store::version::Transaction;
 use crate::document::_Document;
 use crate::errors::{OcrError, limit_error, store_error};
 use crate::objects::set_data;
-use crate::pages::{display_box, resolve, rotation};
+use crate::pages::{PageSource, display_box, resolve, rotation};
 use crate::pixmap::Pixmap;
 
 /// The resource name of a layer's font, followed by a number when the page
 /// already names a font so.
 const LAYER_FONT: &str = "PyroOCR";
-/// The `/BaseFont` of a layer's font, which no font program backs.
-const LAYER_BASE_FONT: &str = "PyroOCR-Gothic";
 
 /// Maps an OCR error to `FileNotFoundError`, `LimitError`, or `OcrError`.
 fn ocr_error(error: Error) -> PyErr {
@@ -120,18 +118,48 @@ impl _OcrEngine {
     }
 }
 
-/// Plans candidate hybrid OCR regions from placed raster image boxes and
-/// legible non-artifact native text boxes under the document's active budget.
+/// Native text boxes retained for filtering after Python renders the planned regions.
+#[pyclass(frozen, module = "pyropdf._core")]
+pub struct _HybridText {
+    boxes: Vec<DisplayRect>,
+}
+
+#[pymethods]
+impl _HybridText {
+    fn __len__(&self) -> PyResult<usize> {
+        crate::errors::boundary(|| self.boxes.len())
+    }
+}
+
+/// Reads the page's versioned, memoized native content under the same element
+/// and operation limits as Page.content. Only planned render boxes cross into Python.
 #[pyfunction]
-pub fn plan_hybrid_ocr_regions(
-    document: &_Document,
-    images: Vec<DisplayRect>,
-    coverage_text: Vec<DisplayRect>,
+pub fn hybrid_ocr_page(
+    py: Python<'_>,
+    source: PageSource<'_>,
+    page: (u32, u16),
     bounds: DisplayRect,
-) -> PyResult<Vec<DisplayRect>> {
+    plan_regions: bool,
+    max_elements: u64,
+) -> PyResult<(Vec<DisplayRect>, _HybridText)> {
     crate::errors::boundary(|| {
-        let budget = document.budget();
-        plan_hybrid_regions(&images, &coverage_text, bounds, &budget).map_err(ocr_error)
+        crate::items::with_content(
+            py,
+            source,
+            page,
+            (true, false, true),
+            (true, Some(bounds), Some(max_elements)),
+            |content, budget| {
+                let analysis = analyze_hybrid_page(content, bounds, plan_regions, budget)
+                    .map_err(ocr_error)?;
+                Ok((
+                    analysis.regions,
+                    _HybridText {
+                        boxes: analysis.native_text,
+                    },
+                ))
+            },
+        )
     })?
 }
 
@@ -142,7 +170,7 @@ pub fn plan_hybrid_ocr_regions(
 pub fn filter_hybrid_ocr_words(
     document: &_Document,
     words: Vec<DisplayOcrWord>,
-    native_boxes: Vec<DisplayRect>,
+    native_boxes: &_HybridText,
     rotation: usize,
     page_size: (f64, f64),
     deduplicate_words: bool,
@@ -152,7 +180,7 @@ pub fn filter_hybrid_ocr_words(
         let budget = document.budget();
         filter_hybrid_words(
             &words,
-            &native_boxes,
+            &native_boxes.boxes,
             rotation,
             page_size,
             deduplicate_words,

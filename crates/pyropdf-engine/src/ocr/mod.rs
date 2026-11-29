@@ -23,9 +23,13 @@ use rten_tensor::Layout as _;
 use rten_tensor::NdTensor;
 
 pub use self::hybrid::{
-    DisplayOcrWord, DisplayRect, MAX_HYBRID_REGIONS, filter_hybrid_words, plan_hybrid_regions,
+    DisplayOcrWord, DisplayRect, HybridPage, MAX_HYBRID_REGIONS, analyze_hybrid_page,
+    filter_hybrid_words, plan_hybrid_regions,
 };
 pub use self::layer::{Layer, LayerWord, layer};
+
+/// The /BaseFont of a pyropdf invisible OCR layer, used when deduplicating repeated recognition.
+pub const LAYER_BASE_FONT: &str = "PyroOCR-Gothic";
 
 const DETECTOR_THRESHOLD: f32 = 0.3;
 const DETECTOR_BOX_THRESHOLD: f32 = 0.5;
