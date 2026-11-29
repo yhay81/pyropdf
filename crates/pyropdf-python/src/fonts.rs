@@ -39,6 +39,48 @@ use crate::objects::{Root, Step, resolve_dict};
 use crate::pixmap::bridge_error;
 use crate::shadings::CanvasShadings;
 
+type FontObjectId = (u32, u16);
+type FontCandidate = (
+    FontObjectId,
+    &'static str,
+    Vec<FontObjectId>,
+    Vec<FontObjectId>,
+);
+
+fn font_object_id(reference: Reference) -> FontObjectId {
+    (reference.number(), reference.generation())
+}
+
+/// Get each eligible program and the exact descriptor and font objects it serves.
+#[pyfunction]
+pub fn font_subset_candidates(
+    py: Python<'_>,
+    document: &_Document,
+) -> PyResult<Vec<FontCandidate>> {
+    crate::errors::boundary(|| {
+        let (version, index, budget) = crate::pages::index(document)?;
+        py.detach(|| {
+            let mut rows = BudgetVec::new(&budget);
+            let ids =
+                |references: BudgetVec<'_, Reference>| -> pyropdf_store::Result<Vec<FontObjectId>> {
+                    let mut out = BudgetVec::new(&budget);
+                    out.try_extend(references.into_vec().into_iter().map(font_object_id))?;
+                    Ok(out.into_vec())
+                };
+            for program in fonts::candidates::collect(&version, &index, &budget)?.into_vec() {
+                rows.try_push((
+                    font_object_id(program.stream),
+                    program.format,
+                    ids(program.descriptors)?,
+                    ids(program.fonts)?,
+                ))?;
+            }
+            Ok(rows.into_vec())
+        })
+        .map_err(|e| store_error(&e))
+    })?
+}
+
 /// Returns, for each font dictionary of `fonts`, by object number and
 /// generation, the sorted glyph IDs that the pages and their annotation
 /// appearances draw with it, interpreted with the GIL released.

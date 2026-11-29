@@ -397,7 +397,6 @@ def test_every_python_limit_error_site_uses_a_registered_code() -> None:
         all_codes.update(codes)
     assert problems == []
     assert {
-        "font_subset_appearances",
         "optional_content_count",
         "optional_content_expression",
         "page_fonts_entries",

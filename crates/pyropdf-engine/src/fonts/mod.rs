@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 mod agl;
 pub mod bitmap;
+pub mod candidates;
 mod cff;
 pub mod codec;
 pub mod colour;

@@ -519,6 +519,9 @@ def unmatte_image_samples(
     components: int,
     document: _Document | None = None,
 ) -> bytes: ...
+def font_subset_candidates(
+    document: _Document, /
+) -> list[tuple[tuple[int, int], str, list[tuple[int, int]], list[tuple[int, int]]]]: ...
 def used_glyphs(document: _Document, fonts: list[tuple[int, int]], /) -> list[list[int]]: ...
 
 class _Font:
