@@ -1214,6 +1214,7 @@ def page_layout(
     chars: bool,
     max_glyphs: int | None,
     max_size: int | None,
+    record_chars: bool = False,
     /,
 ) -> tuple[float, float, list[Any], int, CharColumns | None]: ...
 def page_words(

@@ -250,6 +250,22 @@ def test_html_turns_rotated_lines_along_their_baseline() -> None:
     assert f"left:{line.quad.ul.x:g}pt;top:{line.quad.ul.y:g}pt" in paragraph
 
 
+def test_replaced_span_chars_supply_xml_and_dictionary_output() -> None:
+    page = pyropdf.open(build_text_pdf("BT /F1 12 Tf 72 700 Td (A) Tj ET")).pages[0]
+    layout = page.layout(chars=True)
+    (block,) = layout.blocks
+    (line,) = block.lines
+    (span,) = line.spans
+    (original,) = span.chars
+    edited = replace(original, text="x<&")
+    changed = replace(layout, blocks=(replace(block, lines=(replace(line, spans=(replace(span, chars=(edited,)),)),)),))
+
+    assert next(_xml(changed.to_xml()).iter("char")).get("c") == edited.text
+    assert changed.to_dict()["blocks"][0]["lines"][0]["spans"][0]["chars"][0]["c"] == edited.text
+    assert layout.chars is not None
+    assert layout.chars[0] == original
+
+
 def test_xml_lists_blocks_lines_fonts_and_chars() -> None:
     page = pyropdf.open(build_text_pdf("BT /F1 20 Tf 72 700 Td (A) Tj 20 0 Td (gap) Tj ET")).pages[0]
     layout = page.layout(chars=True)

@@ -4,6 +4,8 @@
 //! and `select_text` in `rust/src/document/extraction.rs` at
 //! 036be111cafe77755db4bb2be17bc70a8f2f9d82.
 
+mod char_layout;
+
 use std::ptr;
 use std::sync::Arc;
 
@@ -286,7 +288,7 @@ pub fn document_text(
 /// The layout of a page as `page_layout` returns it: `(width, height,
 /// blocks, skipped, columns)`, with the columns of the chars when the layout
 /// has them.
-type LayoutTuple = (f64, f64, Vec<BlockTuple>, usize, Option<CharColumns>);
+type LayoutTuple = (f64, f64, Py<PyList>, usize, Option<CharColumns>);
 
 /// Returns the layout of the page whose object is `number` and
 /// `generation`, each span with its characters when `chars` is set, with
@@ -294,6 +296,7 @@ type LayoutTuple = (f64, f64, Vec<BlockTuple>, usize, Option<CharColumns>);
 /// those of [`page_text`], and `max_size` also bounds the layout's strings.
 /// The layout is memoized with what interpreting the page may read.
 #[pyfunction]
+#[pyo3(signature = (document, number, generation, options, chars, max_glyphs, max_size, record_chars=false))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the page, its options, and the two budgets of one call"
@@ -307,31 +310,39 @@ pub fn page_layout(
     chars: bool,
     max_glyphs: Option<u64>,
     max_size: Option<u64>,
+    record_chars: bool,
 ) -> PyResult<LayoutTuple> {
     crate::errors::boundary(|| {
-        let limits = (max_glyphs, max_size);
-        with_layout(
+        let (result, budget) = layout_result(
             py,
             document,
             (number, generation),
             options,
             chars,
-            limits,
-            |layout, budget| {
-                let columns = if chars {
-                    Some(CharColumns::new(&layout.blocks, budget)?)
-                } else {
-                    None
-                };
-                Ok((
-                    layout.width,
-                    layout.height,
-                    layout.blocks.clone(),
-                    layout.skipped,
-                    columns,
-                ))
-            },
-        )
+            (max_glyphs, max_size),
+        )?;
+        let PageResult::Layout(layout) = &*result else {
+            return Err(mismatch());
+        };
+        let columns = if chars {
+            Some(py.detach(|| CharColumns::new(&layout.blocks, &budget))?)
+        } else {
+            None
+        };
+        let blocks = if record_chars {
+            char_layout::blocks(py, &layout.blocks, &budget)?
+        } else {
+            // Tagged reading consumes raw character tuples, and Markdown uses
+            // the unstyled block shape. Both can borrow the same cached data.
+            PyList::new(py, &layout.blocks)?
+        };
+        Ok((
+            layout.width,
+            layout.height,
+            blocks.unbind(),
+            layout.skipped,
+            columns,
+        ))
     })?
 }
 

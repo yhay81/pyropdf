@@ -1,0 +1,84 @@
+{
+  "python": "3.11.18",
+  "machine": "arm64",
+  "rows": [
+    {
+      "file": "f1040.pdf",
+      "options": {
+        "chars": false
+      },
+      "span_chars": 0,
+      "layout_sha256": "6601efe0e48a4931cae1003f3e059b6eb127ba6decaf8b7f3f9cc05819b17a6e",
+      "total_median_ms": 1.677,
+      "binding_median_ms": 0.423,
+      "python_assembly_median_ms": 1.136,
+      "python_peak_median_bytes": 925331
+    },
+    {
+      "file": "f1040.pdf",
+      "options": {
+        "chars": true
+      },
+      "span_chars": 5319,
+      "layout_sha256": "72f7ce390b35fae936235cc63bdfeb1fc63775bde1034528c95af8619af927a8",
+      "total_median_ms": 6.987,
+      "binding_median_ms": 2.075,
+      "python_assembly_median_ms": 4.596,
+      "python_peak_median_bytes": 4684419
+    },
+    {
+      "file": "bill-hr815.pdf",
+      "options": {
+        "chars": false
+      },
+      "span_chars": 0,
+      "layout_sha256": "3c1d5fb41f7ad27589bc1702dc49fa083bd4825ea4a9b9ad703cd84461c2a694",
+      "total_median_ms": 0.603,
+      "binding_median_ms": 0.175,
+      "python_assembly_median_ms": 0.386,
+      "python_peak_median_bytes": 368888
+    },
+    {
+      "file": "bill-hr815.pdf",
+      "options": {
+        "chars": true
+      },
+      "span_chars": 1967,
+      "layout_sha256": "4aa24012127f7ee41a79edcd85f38f94ae0701b1654bc889cd53cdd04855a177",
+      "total_median_ms": 3.645,
+      "binding_median_ms": 0.84,
+      "python_assembly_median_ms": 2.397,
+      "python_peak_median_bytes": 1718912
+    },
+    {
+      "file": "mhlw-doc.pdf",
+      "options": {
+        "styles": true,
+        "exact_bboxes": true,
+        "unmapped": "glyph_id",
+        "chars": false
+      },
+      "span_chars": 0,
+      "layout_sha256": "4ba664410d9201696f7265121b8263f32ab54209bb436a45e63d8f2e06af15db",
+      "total_median_ms": 0.51,
+      "binding_median_ms": 0.136,
+      "python_assembly_median_ms": 0.335,
+      "python_peak_median_bytes": 265844
+    },
+    {
+      "file": "mhlw-doc.pdf",
+      "options": {
+        "styles": true,
+        "exact_bboxes": true,
+        "unmapped": "glyph_id",
+        "chars": true
+      },
+      "span_chars": 965,
+      "layout_sha256": "ff58db8edfe8ca27ecaf25a0dd7fa67c24451beb120b0d8eb9ba3b4c09ed0d6e",
+      "total_median_ms": 1.891,
+      "binding_median_ms": 0.434,
+      "python_assembly_median_ms": 1.425,
+      "python_peak_median_bytes": 989600
+    }
+  ]
+}
