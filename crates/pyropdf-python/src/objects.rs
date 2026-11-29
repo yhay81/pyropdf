@@ -634,6 +634,45 @@ pub fn object_get<'py>(
     })?
 }
 
+/// Checks the addressed dictionary for a raw key, including an entry whose
+/// value is null or an unresolved reference.
+#[pyfunction]
+pub fn object_contains_key(
+    document: &_Document,
+    root: Root,
+    path: Vec<Step>,
+    key: &[u8],
+) -> PyResult<bool> {
+    crate::errors::boundary(|| {
+        let version = document.reading()?;
+        let object;
+        let container = if root.is_none() {
+            // Borrow the trailer, including any directly nested containers.
+            let Some((first, rest)) = path.split_first() else {
+                return Ok(version.trailer().get(key).is_some());
+            };
+            let Step::Key(name) = first else {
+                return Err(stale(root, &path));
+            };
+            let first = version
+                .trailer()
+                .get(name)
+                .filter(|value| matches!(value, Value::Dict(_) | Value::Array(_)))
+                .ok_or_else(|| stale(root, &path))?;
+            walk(first, root, rest).map_err(|_| stale(root, &path))?
+        } else {
+            object = root_value(&version, root, &path, &document.budget())?;
+            walk(&object, root, &path)?
+        };
+        let dict = match container {
+            Value::Dict(dict) => dict,
+            Value::Stream(stream) => stream.dict(),
+            _ => return Err(stale(root, &path)),
+        };
+        Ok(dict.get(key).is_some())
+    })?
+}
+
 /// Returns the keys of the dictionary, or the stream's dictionary, that
 /// `root` and `path` name, in order.
 #[pyfunction]
