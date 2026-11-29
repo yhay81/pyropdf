@@ -39,7 +39,7 @@ from pyropdf._measurement import (
     _read_page_viewports,
     _write_page_viewports,
 )
-from pyropdf._objects import Dictionary
+from pyropdf._objects import Dictionary, _unlocked
 from pyropdf._ocr import (
     OcrEngine,
     OcrMode,
@@ -57,7 +57,7 @@ from pyropdf._ocr import (
     _validate_ocr_tiles,
 )
 from pyropdf._operations import _DEFAULT_MAX_CONTENT_SIZE, Operations, _from_core
-from pyropdf._page_labels import _label, _read_page_labels
+from pyropdf._page_labels import _format_label
 from pyropdf._pixmap import Colorspace, _render_background, _render_colorspace, _render_matrix, _validate_bool
 from pyropdf._prepress import BoxStyle, SeparationPlate, box_styles, separations, write_box_styles, write_separations
 from pyropdf._presentations import (
@@ -292,7 +292,14 @@ class Page:
     @property
     def label(self) -> str:
         """Return the page's label from ``doc.page_labels``, or ``""`` when no range covers it."""
-        return _label(_read_page_labels(self._document), self.index)
+        found = _core.page_label_at(_unlocked(self._document), self._number, self._generation)
+        if found is None:
+            raise self._stale()
+        index, row = found
+        if row is None:
+            return ""
+        start, style, prefix, first = row
+        return _format_label(index - start + first, style, prefix)
 
     @property
     def duration(self) -> float | None:

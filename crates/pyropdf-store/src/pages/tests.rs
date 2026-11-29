@@ -522,3 +522,24 @@ fn an_edit_and_a_page_read_parse_only_the_written_page() {
     }
     assert!(checked >= 10, "{checked} corpus files checked");
 }
+
+#[test]
+fn label_tree_depth_remains_bounded_with_an_unlimited_operation() {
+    let mut bodies = vec![(1, "<< /PageLabels 2 0 R >>".to_string())];
+    for number in 2..42 {
+        bodies.push((number, format!("<< /Kids [{} 0 R] >>", number + 1)));
+    }
+    let values = bodies
+        .iter()
+        .map(|(n, s)| (*n, s.as_str()))
+        .collect::<Vec<_>>();
+    let doc = document(&values);
+    let version = doc.current();
+    let budget = Budget::default().with_limit(LimitCode::PageLabelTreeDepth, None);
+    let mut reads = Reads::new(&version, &budget);
+    let result = labels::LabelIndex::read(&mut reads, |_| unreachable!());
+    assert_eq!(
+        result.err().unwrap().limit().unwrap().code(),
+        LimitCode::PageLabelTreeDepth
+    );
+}

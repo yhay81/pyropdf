@@ -13,6 +13,8 @@
 //! The index is memoized with its read set (DESIGN.md section 5), so an
 //! edit outside the page tree keeps it: [`PageIndex::memoized`].
 
+pub mod labels;
+
 #[cfg(test)]
 mod tests;
 

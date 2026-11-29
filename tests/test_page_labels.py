@@ -288,3 +288,147 @@ def test_replacing_page_labels_frees_retired_kids_and_bounds_leaves() -> None:
     assert "PageLabels" not in doc.catalog
     assert not ((split_kids | {root_num}) & set(doc.objects))
     assert pyropdf.open(doc.to_bytes()).check().defects == ()
+
+
+def test_tolerant_ranges_follow_indirect_values_and_keep_first_duplicate() -> None:
+    doc = _tree(
+        "<< /Nums 5 0 R /Kids [8 0 R 9 0 R] >>",
+        o5="[true << /P (bad) >> -1 << >> 0 77 99 0 R null 3 6 0 R 3 << /P (duplicate) >> 7]",
+        o6="<< /S 10 0 R /P 11 0 R /St 12 0 R >>",
+        o8="<< /Kids [9 0 R 4 0 R] /Nums [7 << /S /D /P 9 /St false >>] >>",
+        o9="<< /Nums [3 << /P (later) >> 5 << /P (unknown) /S /Other /St -4 >>] >>",
+        o10="/R",
+        o11="<FEFF8868>",
+        o12="14",
+    )
+    assert doc.page_labels == [
+        PageLabelRange(3, "R", "表", 14),
+        PageLabelRange(5, None, "unknown"),
+        PageLabelRange(7),
+    ]
+    assert doc.pages[0].label == ""
+    assert doc.pages.labeled("表XIV") == []
+    assert doc.pages.labeled("") == []
+
+
+def test_index_tracks_indirect_fields_drafts_and_history() -> None:
+    doc = _tree("<< /Nums [0 5 0 R] >>", o5="<< /S /D /P 6 0 R >>", o6="(old-)")
+    page = doc.pages[0]
+
+    def check(prefix: str) -> None:
+        assert doc.page_labels == [PageLabelRange(0, prefix=prefix)]
+        assert page.label == f"{prefix}1"
+        assert doc.pages.labeled(f"{prefix}1") == [0]
+
+    check("old-")
+    with doc.transaction("write prefix"):
+        check("old-")
+        doc.objects[6] = "draft-"
+        check("draft-")
+
+        def abort_inner() -> None:
+            with doc.transaction("inner"):
+                doc.objects[6] = "inner-"
+                check("inner-")
+                raise ZeroDivisionError
+
+        with pytest.raises(ZeroDivisionError):
+            abort_inner()
+        check("draft-")
+    check("draft-")
+    doc.history.undo()
+    check("old-")
+    doc.history.redo()
+    check("draft-")
+
+    def abort_outer() -> None:
+        with doc.transaction("outer"):
+            doc.page_labels = [PageLabelRange(0, prefix="high-")]
+            check("high-")
+            raise ZeroDivisionError
+
+    with pytest.raises(ZeroDivisionError):
+        abort_outer()
+    check("draft-")
+
+
+def test_one_tree_walk_for_all_public_readers_and_unrelated_edits() -> None:
+    from pyropdf import _core  # noqa: PLC0415 - inspect the native memo's walk counter
+
+    doc = _six_page_doc()
+    doc.page_labels = [PageLabelRange(0), PageLabelRange(4, "r", "R-")]
+    handle = doc.pages[4]
+    assert _labels(doc) == ["1", "2", "3", "4", "R-i", "R-ii"]
+    assert len(doc.page_labels) == 2
+    assert doc.pages.labeled("R-ii") == [5]
+    doc.pages[1].obj["Audit"] = 1
+    assert handle.label == "R-i"
+    assert _core.page_label_walk_count(doc._core()) == 1  # noqa: SLF001
+    doc.pages.move(4, 1)
+    assert handle.index == 1
+    assert handle.label == "R-i"
+    assert doc.pages.labeled("R-i") == [1]
+    del doc.pages[1]
+    with pytest.raises(pyropdf.StalePageError):
+        _ = handle.label
+    doc.history.undo()
+    assert handle.label == "R-i"
+
+
+def test_reverse_lookup_clips_ranges_and_handles_large_starts() -> None:
+    doc = _six_page_doc()
+    doc.catalog["PageLabels"] = {
+        "Nums": [
+            1,
+            {"S": pyropdf.Name("A"), "St": 2**62},
+            2,
+            {"S": pyropdf.Name("R"), "St": 2**62},
+            3,
+            {"P": "same"},
+            5,
+            {"S": pyropdf.Name("D"), "P": "sam", "St": 8},
+            99,
+            {"P": "same"},
+        ]
+    }
+    assert doc.pages[0].label == ""
+    assert doc.pages.labeled("same") == [3, 4]
+    assert doc.pages.labeled("sam8") == [5]
+    assert doc.pages.labeled("X") == []
+    assert doc.pages.labeled("\ud800") == []
+
+
+def test_duplicate_and_invalid_pairs_consume_the_read_limits() -> None:
+    doc = _tree("<< /Nums [" + "false false " * 4097 + "] >>")
+    with pytest.raises(pyropdf.LimitError) as refused:
+        doc.pages.labeled("missing")
+    assert refused.value.code == "page_label_ranges"
+    # Each decoded prefix fits by itself, but duplicates still count in UTF-8
+    # bytes. PDFDocEncoding 0x80 is U+2022 (three bytes).
+    doc = _tree("<< /Nums [0 5 0 R 0 5 0 R] >>", o5="<< /P <" + "80" * 175_000 + "> >>")
+    with pytest.raises(pyropdf.LimitError) as refused:
+        _ = doc.pages[0].label
+    assert refused.value.code == "page_label_text_size"
+
+
+def test_repeated_kid_is_reserved_before_visiting_its_left_sibling() -> None:
+    doc = _tree(
+        "<< /Kids [5 0 R 6 0 R 7 0 R] >>",
+        o5="<< /Kids [7 0 R] >>",
+        o6="<< /Nums [0 << /P (first) >>] >>",
+        o7="<< /Nums [0 << /P (later) >>] >>",
+    )
+    assert doc.page_labels == [PageLabelRange(0, None, "first")]
+    assert doc.pages.labeled("first") == [0]
+
+
+def test_stale_generation_and_missing_targets_stay_unresolved() -> None:
+    doc = _tree(
+        "<< /Kids [5 1 R 77 0 R] /Nums [0 5 1 R 0 << /S 6 1 R /P 7 1 R /St 8 1 R >>] >>",
+        o5="<< /Nums [1 << /P (bad) >>] >>",
+        o6="/D",
+        o7="(wrong generation)",
+        o8="42",
+    )
+    assert doc.page_labels == [PageLabelRange(0, None)]
+    assert doc.pages[0].label == ""
