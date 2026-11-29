@@ -74,6 +74,7 @@ mod _core {
     #[pymodule_export]
     use super::content::{
         decode_inline_image, page_operations, parse_operations, serialize_operations,
+        stream_operations,
     };
     #[pymodule_export]
     use super::content_walk::{

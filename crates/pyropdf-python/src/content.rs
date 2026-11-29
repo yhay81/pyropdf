@@ -17,7 +17,7 @@ use pyropdf_engine::content::{
     ContentItem, Operations, PageContent, serialize_operations as encode_operations,
 };
 use pyropdf_store::LimitExceeded;
-use pyropdf_store::budget::{Budget, BudgetVec, LimitCode};
+use pyropdf_store::budget::{Budget, BudgetVec, LimitCode, StreamKind};
 use pyropdf_store::memo::Reads;
 use pyropdf_store::value::{Array, Bytes, Dict, Name, PdfString, Real, Reference, Value};
 
@@ -143,6 +143,39 @@ pub fn decode_inline_image<'py>(
             })
             .map_err(|e| store_error(&e))?;
         Ok(decoded.map(|bytes| PyBytes::new(py, &bytes)))
+    })?
+}
+
+/// Parse a referenced content stream in the calling document's read operation.
+#[pyfunction]
+pub fn stream_operations<'py>(
+    py: Python<'py>,
+    document: &_Document,
+    number: u32,
+    generation: u16,
+) -> PyResult<Option<Content<'py>>> {
+    crate::errors::boundary(|| {
+        let version = document.reading()?;
+        let budget = document.budget();
+        let operations = py
+            .detach(|| -> pyropdf_store::Result<_> {
+                let Some(object) = version.get(number, &budget)? else {
+                    return Ok(None);
+                };
+                let Value::Stream(stream) = object.value().as_ref() else {
+                    return Ok(None);
+                };
+                if object.generation() != generation {
+                    return Ok(None);
+                }
+                let data = stream.decoded_as(StreamKind::PageContent, &budget)?;
+                Operations::parse(Bytes::new(data), &budget).map(Some)
+            })
+            .map_err(|e| store_error(&e))?;
+        operations
+            .as_ref()
+            .map(|ops| tagged(py, ops, &budget))
+            .transpose()
     })?
 }
 
