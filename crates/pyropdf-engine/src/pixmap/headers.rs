@@ -4,6 +4,9 @@ use pyropdf_store::budget::Budget;
 
 use super::DecodeError;
 
+mod placement;
+pub use placement::{Placement, image_placement};
+
 /// PNG file signature (ISO/IEC 15948).
 pub const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -36,68 +39,109 @@ const fn is_jpeg_frame_marker(marker: u8) -> bool {
 /// Returns a JPEG's `(width, height, components, adobe_app14)` from its frame
 /// header without decoding pixel data, polling `budget` during the walk.
 pub fn jpeg_frame(data: &[u8], budget: &Budget) -> Result<(u32, u32, u8, bool), DecodeError> {
-    budget.poll()?;
-    if !data.starts_with(&[0xFF, 0xD8]) {
-        return Err(DecodeError::Invalid(
-            "the JPEG data has no frame header".to_owned(),
-        ));
-    }
-    let mut at = 2_usize;
-    let mut adobe = false;
-    let mut markers = 0_usize;
-    while at + 2 <= data.len() && markers < MAX_JPEG_MARKERS {
-        if markers.is_multiple_of(256) {
+    inspect_jpeg(data, budget, None)
+}
+
+/// State at a marker boundary. Scans end at the first entropy-coded scan or EOI.
+#[derive(Clone, Copy)]
+struct JpegSegments<'a> {
+    rest: &'a [u8],
+    markers: usize,
+}
+
+impl<'a> JpegSegments<'a> {
+    fn next(
+        &mut self,
+        budget: &Budget,
+        skip_stuffed_zero: bool,
+    ) -> Result<Option<(u8, &'a [u8])>, DecodeError> {
+        if self.markers.is_multiple_of(256) {
             budget.poll()?;
         }
-        if data[at] != 0xFF {
-            break;
-        }
-        while at + 1 < data.len() && data[at + 1] == 0xFF {
-            if at.is_multiple_of(65_536) {
+        let Some(mut rest) = self.rest.strip_prefix(&[0xff]) else {
+            return Ok(None);
+        };
+        while let Some(next) = rest.strip_prefix(&[0xff]) {
+            if rest.len().is_multiple_of(65_536) {
                 budget.poll()?;
             }
-            at += 1;
+            rest = next;
         }
-        if at + 2 > data.len() {
+        let Some((&marker, rest)) = rest.split_first() else {
+            return Ok(None);
+        };
+        if marker == 0xda || marker == 0xd9 {
+            return Ok(None);
+        }
+        self.markers += 1;
+        if (marker == 0 && skip_stuffed_zero) || marker == 1 || (0xd0..=0xd7).contains(&marker) {
+            self.rest = rest;
+            return Ok(Some((marker, &[])));
+        }
+        let Some(&length) = rest.first_chunk::<2>() else {
+            return Ok(None);
+        };
+        let Some(size) = usize::from(u16::from_be_bytes(length)).checked_sub(2) else {
+            return Ok(None);
+        };
+        // A truncated payload can still have a complete frame or density header.
+        let (body, tail) = rest[2..].split_at(size.min(rest.len() - 2));
+        self.rest = tail;
+        Ok(Some((marker, body)))
+    }
+}
+
+fn inspect_jpeg(
+    data: &[u8],
+    budget: &Budget,
+    mut placement: Option<&mut placement::Metadata>,
+) -> Result<(u32, u32, u8, bool), DecodeError> {
+    budget.poll()?;
+    let missing = || DecodeError::Invalid("the JPEG data has no frame header".to_owned());
+    let mut segments = JpegSegments {
+        rest: data.strip_prefix(&[0xff, 0xd8]).ok_or_else(missing)?,
+        markers: 0,
+    };
+    let mut adobe = false;
+    let mut frame = None;
+    while frame.is_some() || segments.markers < MAX_JPEG_MARKERS {
+        let mut before = segments;
+        let Some((marker, body)) = segments.next(budget, true)? else {
             break;
+        };
+        if marker == 0
+            && let Some(info) = placement.take()
+        {
+            // Before a scan, a stuffed zero is malformed. Frame detection has
+            // historically skipped it, while density lookup treats it as a
+            // length-bearing segment. Fork only this malformed tail.
+            while let Some((kind, bytes)) = before.next(budget, false)? {
+                info.jpeg_segment(kind, bytes, budget)?;
+            }
+            if frame.is_some() {
+                break;
+            }
+        } else if let Some(info) = placement.as_deref_mut() {
+            info.jpeg_segment(marker, body, budget)?;
         }
-        let marker = data[at + 1];
-        markers += 1;
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            at += 2;
-            continue;
-        }
-        if at + 4 > data.len() {
-            break;
-        }
-        let length = usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]]));
-        if length < 2 {
-            break;
-        }
-        if marker == 0xEE && length >= 7 && data.get(at + 4..at + 9) == Some(b"Adobe") {
+        if marker == 0xee && body.starts_with(b"Adobe") {
             adobe = true;
         }
-        if is_jpeg_frame_marker(marker) && length >= 8 && at + 10 <= data.len() {
-            let height = u32::from(u16::from_be_bytes([data[at + 5], data[at + 6]]));
-            let width = u32::from(u16::from_be_bytes([data[at + 7], data[at + 8]]));
+        if frame.is_none() && is_jpeg_frame_marker(marker) && body.len() >= 6 {
+            let height = u32::from(u16::from_be_bytes([body[1], body[2]]));
+            let width = u32::from(u16::from_be_bytes([body[3], body[4]]));
             if width == 0 || height == 0 {
                 return Err(DecodeError::Invalid(
                     "the JPEG frame header has non-positive dimensions".to_owned(),
                 ));
             }
-            return Ok((width, height, data[at + 9], adobe));
+            frame = Some((width, height, body[5], adobe));
+            if placement.is_none() {
+                break;
+            }
         }
-        let Some(next) = at.checked_add(2 + length) else {
-            break;
-        };
-        at = next;
     }
-    Err(DecodeError::Invalid(
-        "the JPEG data has no frame header".to_owned(),
-    ))
+    frame.ok_or_else(missing)
 }
 
 /// Walks ISO/IEC 15444-1 JP2 boxes inside `data`, bounded by `MAX_JP2_BOXES`

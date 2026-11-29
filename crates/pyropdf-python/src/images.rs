@@ -377,6 +377,24 @@ fn resolve_budget(document: Option<&_Document>) -> PyResult<SharedBudget> {
     }
 }
 
+/// Native placement metadata (dimensions, embedded dpi, and Exif orientation).
+#[pyfunction]
+#[pyo3(signature = (data, document = None))]
+pub fn image_placement(
+    py: Python<'_>,
+    data: &[u8],
+    document: Option<&_Document>,
+) -> PyResult<Option<engine_headers::Placement>> {
+    crate::errors::boundary(|| {
+        let budget = resolve_budget(document)?;
+        budget
+            .check(LimitCode::ImageInputSize, data.len() as u64)
+            .map_err(|e| limit_error(&e))?;
+        py.detach(|| engine_headers::image_placement(data, &budget))
+            .map_err(decode_error)
+    })?
+}
+
 /// Inspects a JPEG frame header, returning `(width, height, components, adobe_app14)`.
 #[pyfunction]
 #[pyo3(signature = (data, document = None))]

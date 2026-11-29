@@ -1,0 +1,27 @@
+{
+  "implementation": "python",
+  "python": "3.11.18",
+  "platform": "macOS-27.2-arm64-arm-64bit",
+  "1_mib": {
+    "idat_bytes": 1048795,
+    "python_peak_bytes": [
+      1049122,
+      1049146,
+      1049122,
+      1049122,
+      1049122
+    ],
+    "median_peak_bytes": 1049122
+  },
+  "32_mib": {
+    "idat_bytes": 33561099,
+    "python_peak_bytes": [
+      33561430,
+      33561430,
+      33561430,
+      33561430,
+      33561430
+    ],
+    "median_peak_bytes": 33561430
+  }
+}
