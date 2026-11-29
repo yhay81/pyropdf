@@ -7,6 +7,29 @@ description: pyropdf API의 근간이 되는 모델 — 표시 좌표, 버전, �
 
 pyropdf는 모든 편집을 하나의 버전 객체 저장소에 기록하고, 모든 페이지를 표시 좌표로 노출합니다. 아래 여섯 가지 규칙이 API의 동작 방식을 설명하며, 끝부분의 [작업에 맞는 API 선택](#choosing-the-operation-for-a-task) 표는 각 작업을 알맞은 진입점으로 안내합니다.
 
+## 검색 결과에서 원본 연산 추적하기 {#trace-a-retrieval-result-to-its-source}
+
+텍스트를 직접 그리는 PDF에서는 반환된 청크를 통해 해당 텍스트를 표시한 원본 연산을 읽을 수 있습니다.
+
+```python
+import pyropdf
+
+with pyropdf.open("input.pdf") as doc:
+    chunks = doc.to_chunks(provenance=True, use_structure="never")
+source = next(
+    source for chunk in chunks for element in chunk.elements
+    for source in element.sources if source.operation is not None
+)
+operation = source.resolve()
+assert operation is not None
+print(source.page, source.page_xref, source.bbox, source.stream, source.operation)
+print(operation.operator, operation.operands)
+```
+
+페이지 인덱스와 연산 인덱스는 0부터 시작하며 `source.version`이 보관하는 불변 버전을 기준으로 합니다. 문서를 편집하거나 닫은 뒤에도 `source.resolve()`는 해당 버전에서 원래 연산을 읽습니다. `version.same_as(other)`로 커밋하지 않은 편집까지 포함해 두 결과가 같은 버전을 참조하는지 확인할 수 있습니다. 텍스트 요소를 묶거나 나눈 뒤에도 각 글리프의 표시 좌표가 유지됩니다. 하나의 글리프가 여러 유니코드 문자에 대응하고 그 문자들 사이에서 텍스트가 나뉘어도 각 부분은 원래 글리프의 경계 상자를 유지합니다.
+
+`kind="inferred"`는 레이아웃에서 추론한 공백이나 표 구조를 나타냅니다. 중첩된 Form이나 주석의 외형에 포함된 글리프의 경우, 인터프리터가 그리기 연산을 식별하지 못하면 표시 경계 상자와 함께 `kind="unresolved"`가 반환됩니다. 그려진 이미지의 객체 번호를 알면 그 번호도 보존합니다. 이 내보내기 경로는 PDF에서 직접 내용을 추출하며 OCR을 실행하지 않습니다. `doc.to_json(provenance=True)`는 위치와 인덱스를 직렬화합니다. PDF 연산을 식별할 수 있는 경우 `operation_sha256`은 원래 표기와 공백을 포함한 저장 바이트의 해시입니다. Python 청크 객체에서는 해당 버전을 읽는 인터페이스도 사용할 수 있습니다.
+
 ## 표시 좌표 {#display-coordinates}
 
 단어와 검색 결과의 경계 상자, 주석 사각형, `clip`, 페이지 박스를 포함해 API의 모든 사각형과 점은 **표시 좌표(display coordinates)**를 사용합니다. 단위는 1/72인치 포인트이며, 원점은 보이는 페이지의 왼쪽 위 모서리이고 `y` 값은 아래로 갈수록 커집니다. 보이는 페이지는 MediaBox로 잘라낸 CropBox에 페이지 회전을 적용한 영역이므로, `page.rect`는 뷰어에 표시되는 그대로 `(0, 0, width, height)`가 됩니다.

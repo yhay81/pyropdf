@@ -85,12 +85,13 @@ pub fn parse_operations<'py>(
 #[pyfunction]
 pub fn page_operations<'py>(
     py: Python<'py>,
-    document: &_Document,
+    source: crate::pages::PageSource<'_>,
     number: u32,
     generation: u16,
 ) -> PyResult<Option<Content<'py>>> {
     crate::errors::boundary(|| {
-        let (version, index, budget) = crate::pages::index(document)?;
+        let budget = source.budget();
+        let (version, index) = source.index(&budget)?;
         let Some(at) = index.index_of(Reference::new(number, generation)) else {
             return Ok(None);
         };

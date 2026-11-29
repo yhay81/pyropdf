@@ -1852,6 +1852,7 @@ class Document:
         self,
         pages: Iterable[int] | None = None,
         *,
+        provenance: bool = False,
         table_strategy: Literal["lines", "text"] | None = "lines",
         use_structure: Literal["auto", "always", "never"] = "auto",
         expand_abbreviations: bool = False,
@@ -1867,6 +1868,11 @@ class Document:
         """Return the given pages of the current version as JSON: each page's size and its elements.
 
         Page selection and extraction use one version even while another thread edits the document.
+        With ``provenance=True``, each element includes its contributing display locations and known
+        PDF stream/operation indexes. A structure-tree block records its display box with an
+        unresolved operator. Use ``use_structure="never"`` for geometric glyph evidence.
+        The export charges 256 bytes plus UTF-8 text per source record
+        against ``max_size``. :meth:`to_chunks` also returns a reader for the captured version.
 
         The document is ``{"pages": [...]}``, each page ``{"index",
         "width", "height", "elements"}``, and each element as
@@ -1883,6 +1889,7 @@ class Document:
         _chunks.validate_options(
             table_strategy,
             max_size,
+            provenance=provenance,
             use_structure=use_structure,
             expand_abbreviations=expand_abbreviations,
             ruby=ruby,
@@ -1898,6 +1905,7 @@ class Document:
                 export_pages,
                 table_strategy=table_strategy,
                 max_size=max_size,
+                provenance=provenance,
                 use_structure=use_structure,
                 expand_abbreviations=expand_abbreviations,
                 ruby=ruby,
@@ -1914,6 +1922,7 @@ class Document:
         pages: Iterable[int] | None = None,
         *,
         max_chars: int = _chunks._DEFAULT_MAX_CHARS,  # noqa: SLF001
+        provenance: bool = False,
         table_strategy: Literal["lines", "text"] | None = "lines",
         use_structure: Literal["auto", "always", "never"] = "auto",
         expand_abbreviations: bool = False,
@@ -1929,6 +1938,9 @@ class Document:
         """Return the elements of :meth:`to_json` grouped into retrieval chunks of at most ``max_chars`` characters.
 
         Page selection and extraction use one version even while another thread edits the document.
+        With ``provenance=True``, each element supplies :attr:`Element.sources`. Their
+        :meth:`RetrievalSource.resolve` reads the original content operator from the captured version.
+        A split element keeps the contributors intersecting its own text.
 
         A chunk is a run of consecutive elements joined as Markdown, headings
         marked with ``#``; each heading starts a chunk, and
@@ -1948,6 +1960,7 @@ class Document:
         _chunks.validate_options(
             table_strategy,
             max_size,
+            provenance=provenance,
             use_structure=use_structure,
             expand_abbreviations=expand_abbreviations,
             ruby=ruby,
@@ -1964,6 +1977,7 @@ class Document:
                 max_chars=max_chars,
                 table_strategy=table_strategy,
                 max_size=max_size,
+                provenance=provenance,
                 use_structure=use_structure,
                 expand_abbreviations=expand_abbreviations,
                 ruby=ruby,

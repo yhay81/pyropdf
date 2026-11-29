@@ -25,7 +25,8 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
-from pyropdf import _markdown
+from pyropdf import _core, _markdown
+from pyropdf._chunk_sources import PageEvidence, RetrievalSource, RetrievalVersion, clipped, relocated, shifted
 from pyropdf._errors import LimitError
 from pyropdf._geometry import Rect
 
@@ -81,6 +82,8 @@ class Element:
     alt_text: str | None = None
     language: str | None = None
     image: str | None = None
+    sources: tuple[RetrievalSource, ...] = ()
+    """Contributing source locations when the caller requests provenance."""
 
     def to_dict(self) -> dict[str, Any]:
         """Return the element as JSON-safe values: ``kind``, ``page``, ``bbox``, ``text``, and optional metadata."""
@@ -100,6 +103,8 @@ class Element:
             record["language"] = self.language
         if self.image is not None:
             record["image"] = self.image
+        if self.sources:
+            record["sources"] = [source.to_dict() for source in self.sources]
         return record
 
     def _markdown(self) -> str:
@@ -164,6 +169,7 @@ def validate_options(  # noqa: PLR0913 - validates all shared retrieval export o
     table_strategy: object,
     max_size: object,
     *,
+    provenance: object = False,
     use_structure: object = "auto",
     expand_abbreviations: object = False,
     ruby: object = "omit",
@@ -188,11 +194,15 @@ def validate_options(  # noqa: PLR0913 - validates all shared retrieval export o
         use_layout=use_layout,
         layout_engine=layout_engine,
     )
+    if not isinstance(provenance, bool):
+        msg = "provenance must be a bool"
+        raise TypeError(msg)
 
 
 def export_json(  # noqa: PLR0913 - keyword-only retrieval export options.
     pages: Sequence[Page],
     *,
+    provenance: bool = False,
     table_strategy: Literal["lines", "text"] | None,
     max_size: int | None,
     use_structure: Literal["auto", "always", "never"] = "auto",
@@ -219,7 +229,7 @@ def export_json(  # noqa: PLR0913 - keyword-only retrieval export options.
         use_layout=use_layout,
         layout_engine=layout_engine,
     )
-    page_records, exporter = _pages_elements(pages, config)
+    page_records, exporter = _pages_elements(pages, config, provenance=provenance)
     records = [
         {
             "index": page.index,
@@ -238,6 +248,7 @@ def export_chunks(  # noqa: PLR0913 - keyword-only retrieval export options.
     pages: Sequence[Page],
     *,
     max_chars: int,
+    provenance: bool,
     table_strategy: Literal["lines", "text"] | None,
     max_size: int | None,
     use_structure: Literal["auto", "always", "never"] = "auto",
@@ -264,14 +275,16 @@ def export_chunks(  # noqa: PLR0913 - keyword-only retrieval export options.
         use_layout=use_layout,
         layout_engine=layout_engine,
     )
-    page_records, exporter = _pages_elements(pages, config)
+    page_records, exporter = _pages_elements(pages, config, provenance=provenance)
     elements = [element for _, _, page_elements in page_records for element in page_elements]
     chunks = _assemble(elements, max_chars)
     exporter.commit()
     return chunks
 
 
-def _structure_elements(blocks: Sequence[StructureBlock], budget: _Budget) -> list[Element]:
+def _structure_elements(
+    blocks: Sequence[StructureBlock], budget: _Budget, evidence: PageEvidence | None
+) -> list[Element]:
     """Convert structure blocks for one page into :class:`Element` records within ``budget``."""
     elements: list[Element] = []
     for block in blocks:
@@ -295,6 +308,7 @@ def _structure_elements(blocks: Sequence[StructureBlock], budget: _Budget) -> li
                     bbox=block.bbox,
                     text=table_md,
                     rows=block.rows,
+                    sources=(evidence.source("unresolved", table_md, block.bbox, None),) if evidence else (),
                     language=block.language,
                 )
             )
@@ -309,6 +323,9 @@ def _structure_elements(blocks: Sequence[StructureBlock], budget: _Budget) -> li
                 bbox=block.bbox,
                 text=block.text,
                 level=block.level,
+                sources=(evidence.source("unresolved", block.text, block.bbox, (0, len(block.text))),)
+                if evidence
+                else (),
                 alt_text=block.alt_text,
                 language=block.language,
                 image=block.image,
@@ -326,6 +343,7 @@ def _geometric_page_elements(  # noqa: PLR0913 - extracts one geometric page's e
     exporter: _markdown._ImageExporter,
     levels: dict[float, int],
     budget: _Budget,
+    evidence: PageEvidence | None,
     data: Any,  # noqa: ANN401 - optional PageStructureData from _structure_reading.
     layout_cache: _markdown._LayoutCache | None = None,
 ) -> tuple[tuple[float, float], list[Element]]:
@@ -348,7 +366,7 @@ def _geometric_page_elements(  # noqa: PLR0913 - extracts one geometric page's e
             layout, words = _markdown._filter_layout_by_ml_chrome(layout, words, ml_regions, table_bboxes)  # noqa: SLF001
         if ml_regions:
             ml_headings = _markdown._ml_line_headings(layout, ml_regions, table_bboxes) or None  # noqa: SLF001
-    elements = _PageReader(page.index, layout, levels, budget, ml_headings=ml_headings).read(
+    elements = _PageReader(page.index, layout, levels, budget, evidence=evidence, ml_headings=ml_headings).read(
         tables, words if tables else None
     )
     kept_images = _markdown._filter_images_by_margins(page_gfx.images, body_clip, body_empty=False)  # noqa: SLF001
@@ -356,13 +374,19 @@ def _geometric_page_elements(  # noqa: PLR0913 - extracts one geometric page's e
         ref = exporter.export(page_image)
         if ref is not None:
             budget.charge(ref)
-        _place(elements, Element(kind="image", page=page.index, bbox=page_image.item.bbox, text="", image=ref))
+        item = page_image.item
+        sources = (
+            (evidence.source("unresolved", "", item.bbox, None, image_xref=item.xref or None),) if evidence else ()
+        )
+        _place(elements, Element(kind="image", page=page.index, bbox=item.bbox, text="", image=ref, sources=sources))
     return (layout["width"], layout["height"]), elements
 
 
 def _pages_elements(
     pages: Sequence[Page],
     config: _ExportConfig,
+    *,
+    provenance: bool,
 ) -> tuple[list[tuple[Page, tuple[float, float], list[Element]]], _markdown._ImageExporter]:
     """Return each page with its size and elements plus the uncommitted image exporter."""
     if not pages:
@@ -389,8 +413,16 @@ def _pages_elements(
     )
 
     budget = _Budget(config.max_size)
+    version = None
+    if provenance:
+        snapshot = pages[0]._reader()  # noqa: SLF001
+        if not isinstance(snapshot, _core._PageSnapshot):  # noqa: SLF001
+            msg = "retrieval provenance requires pinned export pages"
+            raise TypeError(msg)
+        version = RetrievalVersion(snapshot, budget.evidence)
     result: list[tuple[Page, tuple[float, float], list[Element]]] = []
     for page in pages:
+        evidence = PageEvidence(page, version) if version is not None else None
         data = structure_pages[page.index] if structure_pages is not None else None
         if data is not None and data.blocks is not None:
             body_clip, body_empty = _markdown._page_body_clip(page, config.margins)  # noqa: SLF001
@@ -407,7 +439,7 @@ def _pages_elements(
                 page_gfx.images, body_clip, body_empty=False
             )
             blocks = _markdown._attach_structure_images(blocks, kept_images, exporter)  # noqa: SLF001
-            elements = _structure_elements(blocks, budget)
+            elements = _structure_elements(blocks, budget, evidence)
             result.append((page, (data.width, data.height), elements))
         else:
             size, elements = _geometric_page_elements(
@@ -418,6 +450,7 @@ def _pages_elements(
                 exporter=exporter,
                 levels=levels,
                 budget=budget,
+                evidence=evidence,
                 data=data,
                 layout_cache=layout_cache,
             )
@@ -437,24 +470,39 @@ class _Budget:
         msg = f"the exported text exceeds the {self.max_size}-byte UTF-8 limit"
         raise LimitError(code, msg)
 
-    def charge(self, text: str) -> None:
+    def evidence(self, text: str) -> None:
+        """Reserve a location and its text before adding it to the exported data."""
+        self.charge(text, overhead=256)
+
+    def charge(self, text: str, *, overhead: int = 0) -> None:
         if self.max_size is None:
             return
-        self.used += _markdown.utf8_size(text)
+        self.used += overhead + _markdown.utf8_size(text)
         if self.used > self.max_size:
-            self.fail()
+            code = "export_output_size"
+            msg = (
+                f"retrieval evidence exceeds the {self.max_size}-byte export limit"
+                if overhead
+                else f"the exported text exceeds the {self.max_size}-byte UTF-8 limit"
+            )
+            raise LimitError(code, msg)
+
+
+def _inside(glyph: Rect, box: Rect) -> bool:
+    return box.x0 <= (glyph.x0 + glyph.x1) / 2 <= box.x1 and box.y0 <= (glyph.y0 + glyph.y1) / 2 <= box.y1
 
 
 class _PageReader:
     """Turn one page's layout into elements, as ``page_to_markdown`` turns it into Markdown."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - layout inputs and optional annotations for one page.
         self,
         page: int,
         layout: TextPageDict,
         levels: dict[float, int],
         budget: _Budget,
         *,
+        evidence: PageEvidence | None = None,
         ml_headings: dict[tuple[int, int], tuple[int, int]] | None = None,
     ) -> None:
         self.page = page
@@ -463,8 +511,10 @@ class _PageReader:
         self.budget = budget
         self.ml_headings = ml_headings
         self.elements: list[Element] = []
-        self.lines: list[tuple[str, tuple[float, float, float, float]]] = []
-        self.heading_lines: list[tuple[str, tuple[float, float, float, float]]] = []
+        self.lines: list[tuple[str, tuple[float, float, float, float], tuple[RetrievalSource, ...]]] = []
+        self.evidence = evidence
+        self.table_sources: dict[int, list[RetrievalSource]] = {}
+        self.heading_lines: list[tuple[str, tuple[float, float, float, float], tuple[RetrievalSource, ...]]] = []
         self.heading_level: int | None = None
         self.heading_region: int | None = None
 
@@ -482,24 +532,43 @@ class _PageReader:
                 self.budget.fail()
             raise
         events, memberships, residuals = _markdown._table_events(self.layout, rendered, words)  # noqa: SLF001
+        by_line = self._line_evidence(tables, memberships)
         position = 0
         for block_index, block in enumerate(self.layout["blocks"]):
             for line_index, line in enumerate(block["lines"]):
                 pending = events.get(position, [])
+                sources = by_line[position] if by_line else ()
                 if memberships[position]:
                     before, after = residuals.get(position, ("", ""))
-                    self._line(line, before)
+                    self._line(line, before, sources)
                     self._tables(tables, rendered, pending)
-                    self._line(line, after)
+                    self._line(line, after, sources, trailing=True)
                 else:
                     self._tables(tables, rendered, pending)
                     ml_override = None if self.ml_headings is None else self.ml_headings.get((block_index, line_index))
-                    self._line(line, None, ml_override=ml_override)
+                    self._line(line, None, sources, ml_override=ml_override)
                 position += 1
             self._flush()
         self._flush_heading()
         self._tables(tables, rendered, events.get(position, []))
         return self.elements
+
+    def _line_evidence(self, tables: list[Table], memberships: list[set[int]]) -> list[tuple[RetrievalSource, ...]]:
+        if self.evidence is None:
+            return []
+        # A table may be emitted before all its constituent lines are visited.
+        by_line = []
+        for block in self.layout["blocks"]:
+            for line in block["lines"]:
+                text = _markdown._line_text(line)  # noqa: SLF001
+                sources = self.evidence.line_sources(text, Rect(*line["bbox"]))
+                for table_index in memberships[len(by_line)]:
+                    box = tables[table_index].bbox
+                    for source in sources:
+                        if source.bbox is not None and _inside(source.bbox, box):
+                            self.table_sources.setdefault(table_index, []).append(relocated(source, source.text, None))
+                by_line.append(sources)
+        return by_line
 
     def _add(self, element: Element) -> None:
         self.budget.charge(element.text)
@@ -509,13 +578,23 @@ class _PageReader:
         self,
         line: TextLine,
         override: str | None,
+        sources: tuple[RetrievalSource, ...],
         *,
+        trailing: bool = False,
         ml_override: tuple[int, int] | None = None,
     ) -> None:
         text = _markdown._line_text(line) if override is None else override.strip()  # noqa: SLF001
         if not text:
             return
         bbox = tuple(line["bbox"])
+        if self.evidence is not None and override is not None:
+            whole = _markdown._line_text(line)  # noqa: SLF001
+            at = whole.rfind(text) if trailing else whole.find(text)
+            sources = (
+                clipped(sources, at, at + len(text))
+                if at >= 0
+                else (self.evidence.source("unresolved", text, Rect(*bbox), (0, len(text))),)
+            )
         if ml_override is not None:
             ml_level, region_index = ml_override
             resolved = _markdown._effective_heading_level(line, self.levels, ml_level)  # noqa: SLF001
@@ -525,19 +604,31 @@ class _PageReader:
                 self._flush_heading()
             self.heading_level = resolved
             self.heading_region = region_index
-            self.heading_lines.append((text, bbox))
+            self.heading_lines.append((text, bbox, sources))
             return
         self._flush_heading()
         level = self.levels.get(_markdown._line_size(line))  # noqa: SLF001
         item = _markdown._normalize_list_item(text)  # noqa: SLF001
         if level is None and item is None:
-            self.lines.append((text, bbox))
+            self.lines.append((text, bbox, sources))
             return
         self._flush()
         if level is not None:
-            self._add(Element(kind="heading", page=self.page, bbox=Rect(*bbox), text=text, level=level))
+            self._add(
+                Element(kind="heading", page=self.page, bbox=Rect(*bbox), text=text, level=level, sources=sources)
+            )
         else:
-            self._add(Element(kind="list_item", page=self.page, bbox=Rect(*bbox), text=item or text))
+            normalized = item or text
+            if normalized != text and self.evidence is not None:
+                suffix = 0
+                for before, after in zip(reversed(text), reversed(normalized), strict=False):
+                    if before != after:
+                        break
+                    suffix += 1
+                prefix = len(normalized) - suffix
+                marker = self.evidence.source("inferred", normalized[:prefix], Rect(*bbox), (0, prefix))
+                sources = (marker, *shifted(clipped(sources, len(text) - suffix, len(text)), prefix))
+            self._add(Element(kind="list_item", page=self.page, bbox=Rect(*bbox), text=normalized, sources=sources))
 
     def _tables(self, tables: list[Table], rendered: list[tuple[Any, str]], indexes: list[int]) -> None:
         if not indexes:
@@ -546,38 +637,57 @@ class _PageReader:
         self._flush()
         for index in indexes:
             table = tables[index]
-            self._add(Element(kind="table", page=self.page, bbox=table.bbox, text=rendered[index][1], rows=table.rows))
+            sources = self.table_sources.pop(index, [])
+            if self.evidence is not None:
+                sources.append(self.evidence.source("inferred", "", table.bbox, None))
+            self._add(
+                Element(
+                    kind="table",
+                    page=self.page,
+                    bbox=table.bbox,
+                    text=rendered[index][1],
+                    rows=table.rows,
+                    sources=tuple(sources),
+                )
+            )
 
     def _flush_heading(self) -> None:
         if not self.heading_lines or self.heading_level is None:
             return
-        boxes = [bbox for _, bbox in self.heading_lines]
-        bbox = Rect(
-            min(box[0] for box in boxes),
-            min(box[1] for box in boxes),
-            max(box[2] for box in boxes),
-            max(box[3] for box in boxes),
-        )
-        text = _markdown._join_lines([text for text, _ in self.heading_lines])  # noqa: SLF001
-        level = self.heading_level
+        self._add(self._joined("heading", self.heading_lines, self.heading_level))
         self.heading_lines.clear()
         self.heading_level = None
         self.heading_region = None
-        self._add(Element(kind="heading", page=self.page, bbox=bbox, text=text, level=level))
 
     def _flush(self) -> None:
-        if not self.lines:
-            return
-        boxes = [bbox for _, bbox in self.lines]
+        if self.lines:
+            self._add(self._joined("paragraph", self.lines))
+            self.lines.clear()
+
+    def _joined(
+        self,
+        kind: Literal["heading", "paragraph"],
+        lines: list[tuple[str, tuple[float, float, float, float], tuple[RetrievalSource, ...]]],
+        level: int | None = None,
+    ) -> Element:
+        boxes = [bbox for _, bbox, _ in lines]
         bbox = Rect(
             min(box[0] for box in boxes),
             min(box[1] for box in boxes),
             max(box[2] for box in boxes),
             max(box[3] for box in boxes),
         )
-        text = _markdown._join_lines([text for text, _ in self.lines])  # noqa: SLF001
-        self.lines.clear()
-        self._add(Element(kind="paragraph", page=self.page, bbox=bbox, text=text))
+        text = _markdown._join_lines([text for text, _, _ in lines])  # noqa: SLF001
+        sources = []
+        at = 0
+        if self.evidence is not None:
+            for part, _, locations in lines:
+                if not text.startswith(part, at):
+                    sources.append(self.evidence.source("inferred", " ", None, (at, at + 1)))
+                    at += 1
+                sources.extend(shifted(locations, at))
+                at += len(part)
+        return Element(kind=kind, page=self.page, bbox=bbox, text=text, level=level, sources=tuple(sources))
 
 
 def _place(elements: list[Element], image: Element) -> None:
@@ -636,7 +746,12 @@ def _assemble(elements: list[Element], max_chars: int) -> list[Chunk]:
             pieces = [element]
         else:
             piece_limit = max(1, max_chars - 2) if element.kind == "blockquote" else max_chars
-            pieces = [replace(element, text=piece) for piece in _pieces(element.text, piece_limit)]
+            pieces = []
+            at = 0
+            for piece in _pieces(element.text, piece_limit):
+                start = element.text.index(piece, at)
+                at = start + len(piece)
+                pieces.append(replace(element, text=piece, sources=clipped(element.sources, start, at)))
         for piece in pieces:
             assembler.add(piece, tuple(text for _, text in headings))
     assembler.flush()
