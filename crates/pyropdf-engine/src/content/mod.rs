@@ -33,7 +33,7 @@ pub mod shading;
 #[cfg(test)]
 mod tests;
 pub mod transparency;
-mod walk;
+pub(crate) mod walk;
 #[cfg(test)]
 mod walker_tests;
 

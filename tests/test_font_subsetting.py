@@ -21,6 +21,7 @@ from threading import Event
 
 import pytest
 from corpus import ASSETS
+from test_pages import build_raw_pdf
 
 import pyropdf
 from pyropdf import _core, _fonts
@@ -345,6 +346,116 @@ def test_a_simple_font_held_directly_keeps_its_program_whole() -> None:
     doc = pyropdf.open(doc.to_bytes())
 
     assert doc.subset_fonts() == ()
+
+
+@pytest.mark.parametrize("source", ["direct", "type3", "appearance"])
+def test_a_protected_font_keeps_its_physical_stream_through_a_different_descriptor(source: str) -> None:
+    doc = _exclusive_program()
+    simple = doc.objects[SIMPLE_FONT]
+    descriptor = dict(simple["FontDescriptor"].items())
+    shared = descriptor["FontFile2"]
+    original = shared.read()
+    if source == "direct":
+        alias = dict(simple.items())
+        alias["FontDescriptor"] = descriptor
+        doc.catalog["Extra"] = {"Nested": [alias]}
+    else:
+        descriptor_id = doc.objects.add(descriptor)
+        alias = dict(simple.items())
+        alias["Subtype"] = pyropdf.Name("Type3" if source == "type3" else "TrueType")
+        alias["FontDescriptor"] = doc.objects[descriptor_id]
+        alias_id = doc.objects.add(alias)
+        doc.catalog["Extra"] = doc.objects[alias_id]
+        if source == "appearance":
+            form = {"Type": pyropdf.Name("XObject"), "Subtype": pyropdf.Name("Form"), "BBox": [0, 0, 1, 1]}
+            inner = doc.objects.add_stream(b"", {**form, "Resources": {"Font": {"F": doc.objects[alias_id]}}})
+            outer = doc.objects.add_stream(b"", {**form, "Resources": {"XObject": {"Inner": doc.objects[inner]}}})
+            normal = doc.objects.add_stream(b"", {**form, "Resources": {}})
+            # A hidden rollover state that never contributes a glyph on the page.
+            doc.pages[0].obj["Annots"] = [
+                {
+                    "Type": pyropdf.Name("Annot"),
+                    "Subtype": pyropdf.Name("Stamp"),
+                    "Rect": [0, 0, 1, 1],
+                    "AP": {"N": doc.objects[normal], "R": {"Idle": doc.objects[outer]}},
+                }
+            ]
+    doc = pyropdf.open(doc.to_bytes())
+    candidates = _core.font_subset_candidates(doc._core())  # noqa: SLF001 - distinguish discovery from glyph use.
+    assert [stream[0] for stream, *_ in candidates] == [PROGRAM]
+    report = doc.subset_fonts()
+    # The existing glyph guard marks this nested appearance's page as unknown.
+    expected = [] if source == "appearance" else [PROGRAM]
+    assert [font.xref for font in report] == expected
+    assert doc.objects[shared.xref].read() == original
+
+
+def test_font_discovery_uses_the_store_within_the_callers_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    doc = _mhlw()
+    original = doc.to_bytes()
+
+    def no_iteration(_: object) -> None:
+        pytest.fail("subsetting enumerated the Python object table")
+
+    monkeypatch.setattr(type(doc.objects), "__iter__", no_iteration)
+    with pytest.raises(RuntimeError, match="rollback"), doc.transaction("outer"):  # noqa: PT012 - exercise nested edits.
+        assert [font.xref for font in doc.subset_fonts()] == [PROGRAM]
+        assert doc.subset_fonts() == ()
+        msg = "rollback"
+        raise RuntimeError(msg)
+    assert doc.to_bytes() == original
+    assert not doc.history.steps
+
+
+def test_candidates_use_live_generations_for_fonts_descriptors_and_streams() -> None:
+    raw = build_raw_pdf(
+        {
+            1: "<< /Type /Catalog /Pages 2 0 R >>",
+            2: "<< /Type /Pages /Count 0 /Kids [] >>",
+            3: "<< /Type /Font /Subtype /TrueType /FontDescriptor 4 2 R >>",
+            4: "<< /FontFile2 5 2 R >>",
+            5: "<< /Length 0 >>\nstream\n\nendstream",
+            # This stale reference must not claim the descriptor of a newer generation.
+            6: "<< /Type /Font /Subtype /TrueType /FontDescriptor 4 0 R >>",
+        }
+    )
+    for number in (3, 4, 5):
+        old = f"{number} 0 obj".encode()
+        offset = raw.index(old)
+        raw = raw.replace(old, f"{number} 2 obj".encode())
+        raw = raw.replace(f"{offset:010} 00000 n".encode(), f"{offset:010} 00002 n".encode())
+    doc = pyropdf.open(raw)
+    assert _core.font_subset_candidates(doc._core()) == [((5, 2), "sfnt", [(4, 2)], [(3, 2)])]  # noqa: SLF001
+    assert doc.subset_fonts() == ()
+    assert not doc.history.steps
+
+
+def test_an_oversized_appearance_graph_refuses_atomically() -> None:
+    first, count = 4, 4097
+    states = " ".join(f"/S{i} {first + i} 0 R" for i in range(count))
+    objects = {
+        1: "<< /Type /Catalog /Pages 2 0 R >>",
+        2: "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        3: f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Annots [<< /AP << {states} >> >>] >>",
+    }
+    objects.update(dict.fromkeys(range(first, first + count), "<< >>"))
+    doc = pyropdf.open(build_raw_pdf(objects))
+    before = doc.to_bytes()
+    with pytest.raises(pyropdf.LimitError) as error:
+        doc.subset_fonts()
+    assert error.value.code == "font_subset_appearances"
+    assert not doc.history.steps
+    assert doc.to_bytes() == before
+
+
+def test_cancelled_font_discovery_records_no_edit() -> None:
+    token = pyropdf.CancellationToken()
+    doc = pyropdf.open((ASSETS / "mhlw-doc.pdf").read_bytes(), limits=pyropdf.DocumentLimits(cancellation=token))
+    token.cancel()
+    with pytest.raises(pyropdf.LimitError) as error:
+        doc.subset_fonts()
+    assert error.value.code == "cancelled"
+    assert not doc.history.steps
 
 
 def test_a_font_in_the_form_default_resources_is_left_alone() -> None:

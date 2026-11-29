@@ -53,10 +53,6 @@ _FONT_SUBTYPES = frozenset({"Type0", "Type1", "MMType1", "Type3", "TrueType"})
 #: A subset tag: six uppercase letters and a plus sign (ISO 32000-2 9.9.2).
 _TAG = re.compile(r"[A-Z]{6}\+")
 _UNKNOWN_GLYPHS = 0xFFFFFFFF
-#: Form XObjects of appearance resources that a walk visits.
-_MAX_APPEARANCE_FORMS = 4096
-#: Nesting of direct values that the walk for direct font dictionaries follows.
-_MAX_DEPTH = 32
 #: Form XObjects that ``page.fonts()`` visits.
 _MAX_PAGE_FORMS = 4096
 #: ``/Font`` and ``/XObject`` entries that ``page.fonts()`` visits, over all its resources.
@@ -291,28 +287,6 @@ def font_program(document: Document, font: int | FontInfo) -> FontProgram | None
     return FontProgram(type=kind, data=data)
 
 
-def _xref(value: object) -> int | None:
-    return value.xref if isinstance(value, (Dictionary, Array)) else None
-
-
-def _program(descriptor: object) -> tuple[Stream, str] | None:
-    """Return the program of ``descriptor`` that the subsetter rewrites, and its format."""
-    if not isinstance(descriptor, Dictionary):
-        return None
-    stream = descriptor.get("FontFile2")
-    if isinstance(stream, Stream):
-        return stream, "sfnt"
-    stream = descriptor.get("FontFile3")
-    if isinstance(stream, Stream):
-        subtype = stream.get("Subtype")
-        if subtype == "OpenType":
-            return stream, "sfnt"
-        if subtype in _CFF:
-            return stream, "cff"
-    stream = descriptor.get("FontFile")
-    return (stream, "type1") if isinstance(stream, Stream) else None
-
-
 def _descriptors(font: Dictionary) -> Iterator[Dictionary]:
     """Yield the font descriptor of ``font``, or of its descendant font."""
     if font.get("Subtype") == "Type0":
@@ -324,108 +298,17 @@ def _descriptors(font: Dictionary) -> Iterator[Dictionary]:
         yield descriptor
 
 
-def _direct_fonts(document: Document) -> Iterator[Dictionary]:
-    """Yield the font dictionaries that are direct values of indirect objects."""
-    objects = document.objects
-    for number in objects:
-        pending: list[tuple[object, int]] = [(objects.get(number), 0)]
-        while pending:
-            value, depth = pending.pop()
-            if depth >= _MAX_DEPTH:
-                continue
-            if isinstance(value, Dictionary):
-                if depth and value.xref is not None:
-                    continue
-                if depth and value.get("Type") == "Font":
-                    yield value
-                pending.extend((value[key], depth + 1) for key in value)
-            elif isinstance(value, Array):
-                if depth and value.xref is not None:
-                    continue
-                pending.extend((item, depth + 1) for item in value)
-
-
-def _track_appearance(seen: set[int], xref: int, kind: str) -> bool:
-    if xref in seen:
-        return False
-    seen.add(xref)
-    if len(seen) > _MAX_APPEARANCE_FORMS:
-        msg = f"the appearances reach more than {_MAX_APPEARANCE_FORMS} {kind}"
-        code: LimitCode = "font_subset_appearances"
-        raise LimitError(code, msg)
-    return True
-
-
-def _resource_fonts(roots: list[object]) -> Iterator[Dictionary]:
-    """Yield the fonts that the resources of streams ``roots`` reach, through their form XObjects."""
-    pending = list(roots)
-    seen_streams: set[int] = set()
-    seen_dicts: set[int] = set()
-    while pending:
-        value = pending.pop()
-        if isinstance(value, Dictionary) and not isinstance(value, Stream):
-            # An appearance dictionary, or one of its state dictionaries.
-            if value.xref is None or _track_appearance(seen_dicts, value.xref, "appearance dictionaries"):
-                pending.extend(value[key] for key in value)
-            continue
-        if not isinstance(value, Stream) or value.xref is None:
-            continue
-        if not _track_appearance(seen_streams, value.xref, "form XObjects"):
-            continue
-        resources = value.get("Resources")
-        if not isinstance(resources, Dictionary):
-            continue
-        fonts = resources.get("Font")
-        if isinstance(fonts, Dictionary):
-            yield from (font for key in fonts if isinstance(font := fonts[key], Dictionary))
-        forms = resources.get("XObject")
-        if isinstance(forms, Dictionary):
-            pending.extend(forms[key] for key in forms)
-
-
-def _kept_whole(document: Document) -> set[int]:
-    """Return the object numbers of the font descriptors whose programs stay whole."""
-    fonts = list(_direct_fonts(document))
-    appearances: list[object] = []
-    for page in document.pages:
-        annotations = page.obj.get("Annots")
-        if isinstance(annotations, Array):
-            appearances.extend(item["AP"] for item in annotations if isinstance(item, Dictionary) and "AP" in item)
-    fonts.extend(_resource_fonts(appearances))
-    form = document.catalog.get("AcroForm")
-    if isinstance(form, Dictionary):
-        resources = form.get("DR")
-        default = resources.get("Font") if isinstance(resources, Dictionary) else None
-        if isinstance(default, Dictionary):
-            fonts.extend(font for key in default if isinstance(font := default[key], Dictionary))
-    return {xref for font in fonts for descriptor in _descriptors(font) if (xref := descriptor.xref) is not None}
-
-
 def _programs(document: Document) -> dict[int, _Program]:
-    """Return the programs to subset by stream object number, with the indirect fonts that use them."""
-    whole = _kept_whole(document)
-    programs: dict[int, _Program] = {}
-    blocked: set[int] = set()
-    objects = document.objects
-    for number in objects:
-        font = objects.get(number)
-        if not isinstance(font, Dictionary) or font.get("Type") != "Font" or font.get("Subtype") == "Type3":
-            continue
-        for descriptor in _descriptors(font):
-            found = _program(descriptor)
-            if found is None:
-                continue
-            stream, kind = found
-            if stream.xref is None:
-                continue
-            if descriptor.xref is None or descriptor.xref in whole:
-                blocked.add(stream.xref)
-                continue
-            program = programs.setdefault(stream.xref, _Program(stream, kind, [], []))
-            if all(item.xref != descriptor.xref for item in program.descriptors):
-                program.descriptors.append(descriptor)
-            program.fonts.append(font)
-    return {xref: program for xref, program in programs.items() if xref not in blocked}
+    """Wrap the store's eligible streams and aliases with their exact object generations."""
+    return {
+        stream[0]: _Program(
+            Stream(document, stream),
+            kind,
+            [Dictionary(document, ref) for ref in descriptors],
+            [Dictionary(document, ref) for ref in fonts],
+        )
+        for stream, kind, descriptors, fonts in _core.font_subset_candidates(document._core())  # noqa: SLF001
+    }
 
 
 def _glyphs(document: Document, fonts: list[Dictionary]) -> list[list[int]]:
