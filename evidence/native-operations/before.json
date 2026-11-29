@@ -1,0 +1,118 @@
+{
+  "python": "3.11.18",
+  "platform": "macOS-27.2-arm64-arm-64bit",
+  "drawing_bytes": 56011,
+  "inline_bytes": 4194344,
+  "drawing_count": {
+    "times_ms": [
+      14.857,
+      18.141,
+      15.566,
+      18.14,
+      14.502
+    ],
+    "median_ms": 15.566,
+    "peaks_python_bytes": [
+      3323916,
+      3323916,
+      3323916
+    ],
+    "median_peak_python_bytes": 3323916
+  },
+  "drawing_first": {
+    "times_ms": [
+      20.639,
+      26.983,
+      18.882,
+      14.13,
+      14.927
+    ],
+    "median_ms": 18.882,
+    "peaks_python_bytes": [
+      3323916,
+      3323916,
+      3323916
+    ],
+    "median_peak_python_bytes": 3323916
+  },
+  "drawing_iterate": {
+    "times_ms": [
+      16.131,
+      18.397,
+      14.562,
+      16.421,
+      16.592
+    ],
+    "median_ms": 16.421,
+    "peaks_python_bytes": [
+      3324068,
+      3324068,
+      3324068
+    ],
+    "median_peak_python_bytes": 3324068
+  },
+  "drawing_roundtrip": {
+    "times_ms": [
+      16.642,
+      23.197,
+      16.651,
+      20.287,
+      15.731
+    ],
+    "median_ms": 16.651,
+    "peaks_python_bytes": [
+      3323916,
+      3323916,
+      3323916
+    ],
+    "median_peak_python_bytes": 3323916
+  },
+  "inline_count": {
+    "times_ms": [
+      1.248,
+      0.675,
+      0.563,
+      0.643,
+      0.614
+    ],
+    "median_ms": 0.643,
+    "peaks_python_bytes": [
+      8390737,
+      8390737,
+      8390737
+    ],
+    "median_peak_python_bytes": 8390737
+  },
+  "inline_first": {
+    "times_ms": [
+      0.622,
+      0.56,
+      0.582,
+      0.515,
+      0.507
+    ],
+    "median_ms": 0.56,
+    "peaks_python_bytes": [
+      8390737,
+      8390737,
+      8390737
+    ],
+    "median_peak_python_bytes": 8390737
+  },
+  "inline_roundtrip": {
+    "times_ms": [
+      1.713,
+      0.914,
+      0.848,
+      0.858,
+      0.881
+    ],
+    "median_ms": 0.881,
+    "peaks_python_bytes": [
+      12584923,
+      12584923,
+      12584923
+    ],
+    "median_peak_python_bytes": 12584923
+  }
+}

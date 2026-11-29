@@ -17,7 +17,9 @@ Intended differences from pylopdf:
 
 from __future__ import annotations
 
+import pickle
 import random
+import tracemalloc
 import zlib
 from decimal import Decimal
 from pathlib import Path
@@ -561,3 +563,92 @@ def test_operations_to_bytes_enforces_content_input_size_and_memory_budgets(monk
     with pytest.raises(pyropdf.LimitError) as mem_err:
         Operations([Operation("Tj", (String(b"x" * 256),))])._to_bytes(document=tight_doc._core())  # noqa: SLF001
     assert mem_err.value.code == "memory_size"
+
+
+def test_native_operations_slices_and_snapshot_values() -> None:
+    data = bytearray(b"% first\nq\n0.50 w\nQ\n% end\n")
+    ops = Operations.parse(data)  # ty: ignore[invalid-argument-type] - all byte buffers are accepted.
+    data[:] = b"x" * len(data)
+    assert len(ops) == 3
+    assert repr(ops) == "Operations(3 operations)"
+    assert ops[0] is ops[::-1][-1]
+    assert hash(ops) == hash(Operations(tuple(ops), tail=ops.tail))
+    assert ops[1:2] == Operations.parse(b".5 w")
+    assert ops[:].tail == ops[::-1].tail == ops[::2].tail == b""
+    assert ops[:].to_bytes() == b"% first\nq\n0.50 w\nQ"
+    assert ops[::-1][::2].to_bytes() == b"\nQ% first\nq"
+    assert ops[:: 10**80].to_bytes() == b"% first\nq"
+    assert ops[-(10**80) : -(10**80)].to_bytes() == b""
+    assert ops.to_bytes() == b"% first\nq\n0.50 w\nQ\n% end\n"
+
+    with pyropdf.Document() as doc:
+        page = doc.pages.new()
+        page.operations = ops
+        snapshot = page.operations
+        page.operations = [Operation("n")]
+        assert page.operations != snapshot
+    assert snapshot == ops
+    assert snapshot[::-1].to_bytes() == ops[::-1].to_bytes()
+    assert pickle.loads(pickle.dumps(ops)) == ops  # noqa: S301 - trusted local value.
+    assert pickle.loads(pickle.dumps(ops[::-1])).to_bytes() == ops[::-1].to_bytes()  # noqa: S301
+
+
+def test_native_inline_row_in_a_new_sequence_and_its_output_limit() -> None:
+    src = b"% before\nBI /W 4 /H 1 /CS /G /BPC 8 ID abcd\nEI"
+    image = Operations.parse(src)[0]
+    assert isinstance(image, InlineImage)
+    assert image.data == b"abcd"
+    edited = Operations([image, Operation("q")])
+    assert edited.to_bytes() == src + b"\nq"
+    with pytest.raises(pyropdf.LimitError) as exc:
+        edited._to_bytes(max_size=4)  # noqa: SLF001 - exercise the serializer's explicit limit.
+    assert exc.value.code == "content_input_size"
+    assert pickle.loads(pickle.dumps(edited)).to_bytes() == edited.to_bytes()  # noqa: S301
+
+
+@pytest.mark.parametrize("data", [b"q << / 1 >> BDC", b"[<< / 1 >>] op", b"BI / 1 /W 1 /H 1 /BPC 8 /CS /G ID A EI"])
+def test_invalid_parsed_dictionary_keys_are_rejected_before_access(data: bytes) -> None:
+    with pytest.raises(TypeError, match="dictionary key"):
+        Operations.parse(data)
+
+
+def test_count_and_slice_avoid_copying_an_unused_inline_payload() -> None:
+    # Count, slice and index public operations while leaving a 1 MiB image untouched.
+    payload = b"q BI /W 1024 /H 1024 /BPC 8 /CS /G ID " + b"A" * (1024 * 1024) + b"\nEI Q"
+    tracemalloc.start()
+    try:
+        ops = Operations.parse(payload)
+        assert len(ops) == 3
+        assert ops[::2][0].operator == "q"
+        assert ops[-1].operator == "Q"
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 128 * 1024
+
+
+def test_out_of_range_pdf_real_is_rejected_before_access() -> None:
+    with pytest.raises(ValueError, match="a PDF number is finite"):
+        Operations.parse(b"q [" + b"9" * 310 + b".0] w")
+
+
+def test_repeated_tail_reads_share_the_bytes_and_slices_omit_them() -> None:
+    tail = b"\n% " + b"c" * (256 * 1024)
+    parsed = Operations.parse(b"q" + tail)
+    assert parsed[:].tail == b""
+    first = parsed.tail
+    assert first == tail
+    assert parsed.tail is first
+    assert parsed.to_bytes() == b"q" + tail
+    assert parsed[:].to_bytes() == b"q"
+
+
+@pytest.mark.parametrize("index", [2, -3, 10**80, 0.5])
+def test_parsed_and_authored_rows_raise_the_same_index_error(index: object) -> None:
+    parsed = Operations.parse(b"q")
+    authored = Operations([Operation("q")])
+    with pytest.raises((IndexError, TypeError)) as expected:
+        _ = authored[index]  # ty: ignore[invalid-argument-type] - exercise rejected indexes.
+    with pytest.raises(type(expected.value)) as actual:
+        _ = parsed[index]  # ty: ignore[invalid-argument-type]
+    assert actual.value.args == expected.value.args

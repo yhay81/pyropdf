@@ -2,15 +2,16 @@
 //! page's content as hayro reads it, and any decoded content, each operation
 //! with its bytes (DESIGN.md sections 6 and 14).
 //!
-//! An operation crosses the boundary as `("o", operator, operands, bytes)`,
-//! and an inline image as `("i", entries, data, bytes)`, followed by the
-//! bytes after the last operation. Operands are plain values, not handles:
+//! The snapshot owns the decoded stream. On request it returns an ordinary
+//! row as `("o", operator, operands, source)` or an inline image as
+//! `("i", entries, data, (prefix, suffix))`. Operands are plain values:
 //! `None`, `bool`, `int`, `("f", value, lexeme)` for a real, `("n", bytes)`
 //! for a name, `("s", bytes)` for a string, `("a", items)` for an array, and
 //! `("d", entries)` for a dictionary, whose entries are `(key, value)`.
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBool, PyBytes, PyList, PyTuple};
 use pyo3::{IntoPyObjectExt, intern};
 use pyropdf_engine::content::{
@@ -29,8 +30,11 @@ use crate::objects::input_bytes;
 /// content, which bounds the conversion of an operand.
 const MAX_OPERAND_DEPTH: usize = pyropdf_store::value::MAX_NESTING;
 
-/// The operations of content in the tagged form, and its tail.
-type Content<'py> = (Vec<Bound<'py, PyAny>>, Bound<'py, PyBytes>);
+/// Immutable parsed bytes, operation spans and operands, independent of the document.
+#[pyclass(frozen, module = "pyropdf._core")]
+pub struct _ParsedOperations {
+    rows: Operations,
+}
 
 /// Tokenizes decoded content with the GIL released. `max_size` bounds the
 /// content with `content_input_size`, and `max_operations` the operations
@@ -41,11 +45,11 @@ type Content<'py> = (Vec<Bound<'py, PyAny>>, Bound<'py, PyBytes>);
 #[pyo3(signature = (data, max_operations, max_size, document = None))]
 pub fn parse_operations<'py>(
     py: Python<'py>,
-    data: &[u8],
+    data: Bound<'py, PyBytes>,
     max_operations: Option<u64>,
     max_size: Option<u64>,
     document: Option<&_Document>,
-) -> PyResult<Content<'py>> {
+) -> PyResult<_ParsedOperations> {
     crate::errors::boundary(|| {
         let budget = match document {
             Some(document) => {
@@ -61,21 +65,18 @@ pub fn parse_operations<'py>(
                 .share(),
         };
         budget
-            .check(
-                LimitCode::ContentInputSize,
-                u64::try_from(data.len()).unwrap_or(u64::MAX),
-            )
+            .check(LimitCode::ContentInputSize, data.as_bytes().len() as u64)
             .map_err(|e| limit_error(&e))?;
-        let mut copy = BudgetVec::new(&budget);
-        copy.try_reserve_exact(data.len())
+        // Count the retained bytes as before, but share the immutable Python
+        // buffer across detached parsing, lazy reads and source serialization.
+        budget
+            .charge(LimitCode::MemorySize, data.as_bytes().len() as u64)
             .map_err(|e| limit_error(&e))?;
-        copy.try_extend_from_slice(data)
-            .map_err(|e| limit_error(&e))?;
-        let data = Bytes::new(copy.into_vec());
+        let data = Bytes::new(PyBackedBytes::from(data));
         let operations = py
             .detach(|| Operations::parse(data, &budget))
             .map_err(|e| store_error(&e))?;
-        tagged(py, &operations, &budget)
+        py.detach(|| _ParsedOperations::from_rows(operations, &budget))
     })?
 }
 
@@ -88,7 +89,7 @@ pub fn page_operations<'py>(
     document: &_Document,
     number: u32,
     generation: u16,
-) -> PyResult<Option<Content<'py>>> {
+) -> PyResult<Option<_ParsedOperations>> {
     crate::errors::boundary(|| {
         let (version, index, budget) = crate::pages::index(document)?;
         let Some(at) = index.index_of(Reference::new(number, generation)) else {
@@ -98,7 +99,8 @@ pub fn page_operations<'py>(
         let content = py
             .detach(|| PageContent::read(&mut Reads::new(&version, &budget), page))
             .map_err(|e| store_error(&e))?;
-        tagged(py, content.operations(), &budget).map(Some)
+        py.detach(|| _ParsedOperations::from_rows(content.into_operations(), &budget))
+            .map(Some)
     })?
 }
 
@@ -146,59 +148,145 @@ pub fn decode_inline_image<'py>(
     })?
 }
 
-/// Returns the operations in the tagged form.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "one item per budgeted content operation, and one operand per value parsed under that budget"
-)]
-fn tagged<'py>(
-    py: Python<'py>,
-    operations: &Operations,
-    budget: &Budget,
-) -> PyResult<Content<'py>> {
-    budget.poll().map_err(|e| limit_error(&e))?;
-    let mut items = Vec::new();
-    items.try_reserve_exact(operations.len()).map_err(|error| {
-        MalformedPdfError::new_err(format!("cannot hold the content's operations: {error}"))
-    })?;
-    for (index, operation) in operations.operations().iter().enumerate() {
-        if index.is_multiple_of(1024) {
-            budget.poll().map_err(|e| limit_error(&e))?;
+impl _ParsedOperations {
+    fn from_rows(rows: Operations, budget: &Budget) -> PyResult<Self> {
+        // The former public record constructors rejected invalid values
+        // eagerly. Keep the error at parse time without creating Python rows.
+        for (index, op) in rows.operations().iter().enumerate() {
+            if index.is_multiple_of(1024) {
+                budget.poll().map_err(|e| limit_error(&e))?;
+            }
+            if rows.operator(op) != b"BI" || op.image_span().is_some() {
+                for (i, value) in rows.operands(op).iter().enumerate() {
+                    if i != 0 && i.is_multiple_of(1024) {
+                        budget.poll().map_err(|e| limit_error(&e))?;
+                    }
+                    validate_parsed_operand(value, 0, budget)?;
+                }
+            }
         }
-        let bytes = PyBytes::new(py, operations.bytes(operation));
-        let item = match (
-            operations.image_data(operation),
-            operations.operands(operation),
-        ) {
-            (Some(data), [Value::Dict(dict)]) => (
-                intern!(py, "i"),
-                entries(py, dict, 1)?,
-                PyBytes::new(py, data),
-                bytes,
-            )
-                .into_bound_py_any(py)?,
-            (Some(_), _) => {
-                return Err(MalformedPdfError::new_err(
-                    "an inline image is read without its dictionary",
-                ));
-            }
-            (None, operands) => {
-                let operands = operands
-                    .iter()
-                    .map(|value| operand(py, value, 0))
-                    .collect::<PyResult<Vec<_>>>()?;
-                (
-                    intern!(py, "o"),
-                    PyBytes::new(py, operations.operator(operation)),
-                    operands,
-                    bytes,
-                )
-                    .into_bound_py_any(py)?
-            }
-        };
-        items.push(item);
+        budget.poll().map_err(|e| limit_error(&e))?;
+        Ok(Self { rows })
     }
-    Ok((items, PyBytes::new(py, operations.tail())))
+}
+
+fn validate_parsed_operand(value: &Value, depth: usize, budget: &Budget) -> PyResult<()> {
+    match value {
+        Value::Real(real) if !real.value().is_finite() => {
+            return Err(PyValueError::new_err(format!(
+                "a PDF number is finite: Real('{}')",
+                real.value()
+            )));
+        }
+        Value::Dict(dict) => {
+            check_depth(depth + 1)?;
+            for (i, (key, item)) in dict.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    budget.poll().map_err(|e| limit_error(&e))?;
+                }
+                if key.as_bytes().is_empty() {
+                    return Err(PyTypeError::new_err(
+                        "a dictionary key is non-empty name text: ''",
+                    ));
+                }
+                validate_parsed_operand(item, depth + 1, budget)?;
+            }
+        }
+        Value::Array(array) => {
+            check_depth(depth + 1)?;
+            for (i, item) in array.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    budget.poll().map_err(|e| limit_error(&e))?;
+                }
+                validate_parsed_operand(item, depth + 1, budget)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[pymethods]
+impl _ParsedOperations {
+    fn __len__(&self) -> PyResult<usize> {
+        crate::errors::boundary(|| self.rows.len())
+    }
+
+    fn tail<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        crate::errors::boundary(|| PyBytes::new(py, self.rows.tail()))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "one element per operand of this bounded, already parsed row"
+    )]
+    fn row<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyAny>> {
+        crate::errors::boundary(|| {
+            let op = self
+                .rows
+                .operations()
+                .get(index)
+                .ok_or_else(|| PyIndexError::new_err("operation index out of range"))?;
+            let data = self.rows.data().as_slice();
+            let span = op.span();
+            if let Some(image) = op.image_span() {
+                let [Value::Dict(dict)] = self.rows.operands(op) else {
+                    return Err(MalformedPdfError::new_err(
+                        "an inline image is read without its dictionary",
+                    ));
+                };
+                // The public image owns its payload once. Keep just its leading
+                // and trailing syntax for reuse in a newly authored sequence.
+                return (
+                    intern!(py, "i"),
+                    entries(py, dict, 1)?,
+                    PyBytes::new(py, &data[image.clone()]),
+                    (
+                        PyBytes::new(py, &data[span.start..image.start]),
+                        PyBytes::new(py, &data[image.end..span.end]),
+                    ),
+                )
+                    .into_bound_py_any(py);
+            }
+            let operands = self
+                .rows
+                .operands(op)
+                .iter()
+                .map(|value| operand(py, value, 0))
+                .collect::<PyResult<Vec<_>>>()?;
+            (
+                intern!(py, "o"),
+                PyBytes::new(py, self.rows.operator(op)),
+                operands,
+                PyBytes::new(py, self.rows.bytes(op)),
+            )
+                .into_bound_py_any(py)
+        })?
+    }
+
+    #[pyo3(signature=(selection, include_tail, max_size, document=None))]
+    fn serialize<'py>(
+        &self,
+        py: Python<'py>,
+        selection: (usize, isize, usize),
+        include_tail: bool,
+        max_size: Option<u64>,
+        document: Option<&_Document>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        crate::errors::boundary(|| {
+            let (start, step, count) = selection;
+            let budget = output_budget(max_size, document)?;
+            let bytes = py
+                .detach(|| {
+                    let indices =
+                        std::iter::successors(Some(start), |at| at.checked_add_signed(step))
+                            .take(count);
+                    self.rows.selected_bytes(indices, include_tail, &budget)
+                })
+                .map_err(|e| store_error(&e))?;
+            Ok(PyBytes::new(py, &bytes))
+        })?
+    }
 }
 
 /// Returns an operand in the tagged form; `depth` counts the arrays and
@@ -210,7 +298,7 @@ fn tagged<'py>(
 fn operand<'py>(py: Python<'py>, value: &Value, depth: usize) -> PyResult<Bound<'py, PyAny>> {
     match value {
         // hayro-syntax reads no reference in content, and a stream only as
-        // an inline image, which `tagged` reads.
+        // an inline image, which `row` reads.
         Value::Null | Value::Reference(_) => Ok(py.None().into_bound(py)),
         Value::Boolean(value) => value.into_bound_py_any(py),
         Value::Integer(value) => value.into_bound_py_any(py),
@@ -401,6 +489,21 @@ fn dict_entries(entries: &Bound<'_, PyList>, budget: &Budget) -> PyResult<Dict> 
     Ok(dict)
 }
 
+fn output_budget(
+    max_size: Option<u64>,
+    document: Option<&_Document>,
+) -> PyResult<pyropdf_store::budget::SharedBudget> {
+    Ok(match document {
+        Some(document) => {
+            document.document()?;
+            document.call_budget(&[(LimitCode::ContentInputSize, max_size)])?
+        }
+        None => Budget::default()
+            .with_limit(LimitCode::ContentInputSize, max_size)
+            .share(),
+    })
+}
+
 /// Serializes tagged operations and inline images into content-stream bytes
 /// with F6 output-size accounting (`content_input_size`) and the GIL released.
 #[pyfunction]
@@ -413,15 +516,7 @@ pub fn serialize_operations<'py>(
     document: Option<&_Document>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     crate::errors::boundary(|| {
-        let budget = match document {
-            Some(document) => {
-                document.document()?;
-                document.call_budget(&[(LimitCode::ContentInputSize, max_size)])?
-            }
-            None => Budget::default()
-                .with_limit(LimitCode::ContentInputSize, max_size)
-                .share(),
-        };
+        let budget = output_budget(max_size, document)?;
         budget
             .check(
                 LimitCode::ContentInputSize,
@@ -456,6 +551,30 @@ pub fn serialize_operations<'py>(
                     OwnedItem::Raw {
                         bytes: input_bytes(&raw, &budget)?,
                         is_inline_image,
+                    }
+                }
+                "p" => {
+                    let before: Bound<'_, PyBytes> = tuple.get_item(1)?.extract()?;
+                    let data: Bound<'_, PyBytes> = tuple.get_item(2)?.extract()?;
+                    let after: Bound<'_, PyBytes> = tuple.get_item(3)?.extract()?;
+                    let pieces = [before.as_bytes(), data.as_bytes(), after.as_bytes()];
+                    let size = pieces
+                        .iter()
+                        .fold(0_usize, |n, piece| n.saturating_add(piece.len()));
+                    running_min_size = running_min_size.saturating_add(size);
+                    budget
+                        .check(LimitCode::ContentInputSize, running_min_size as u64)
+                        .map_err(|e| limit_error(&e))?;
+                    let mut bytes = BudgetVec::new(&budget);
+                    bytes.try_reserve_exact(size).map_err(|e| limit_error(&e))?;
+                    for piece in pieces {
+                        bytes
+                            .try_extend_from_slice(piece)
+                            .map_err(|e| limit_error(&e))?;
+                    }
+                    OwnedItem::Raw {
+                        bytes: bytes.into_vec(),
+                        is_inline_image: true,
                     }
                 }
                 "o" => {

@@ -10,10 +10,12 @@ at 036be111cafe77755db4bb2be17bc70a8f2f9d82.
 from __future__ import annotations
 
 import math
+import operator
+import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, overload
+from typing import Any, cast, overload
 
 from pyropdf import _core
 from pyropdf._errors import LimitError
@@ -86,7 +88,7 @@ class InlineImage:
 
     dictionary: Mapping[str, Any]
     data: bytes
-    _source: bytes | None = field(default=None, init=False, repr=False, compare=False)
+    _source: bytes | tuple[bytes, bytes] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Check the dictionary and copy it and the data."""
@@ -99,6 +101,14 @@ class InlineImage:
         object.__setattr__(self, "dictionary", _freeze_value(self.dictionary, 0))
         object.__setattr__(self, "data", bytes(self.data))
 
+    def __getstate__(self) -> list[object]:
+        """Store the original three dataclass fields in a pickle readable by earlier releases."""
+        source = self._source
+        if isinstance(source, tuple):
+            before, after = source
+            return [self.dictionary, self.data, b"".join((before, self.data, after))]
+        return [self.dictionary, self.data, source]
+
     @property
     def operator(self) -> str:
         """Return ``"BI"``, so that every item of :class:`Operations` has an operator."""
@@ -108,6 +118,57 @@ class InlineImage:
     def operands(self) -> tuple[Any, ...]:
         """Return ``()``: an inline image holds its dictionary and data instead."""
         return ()
+
+
+class _ParsedItems(Sequence[Operation | InlineImage]):
+    """A slice of an immutable native snapshot with shared, on-demand public rows."""
+
+    __slots__ = ("cache", "indices", "native")
+
+    def __init__(
+        self, native: _core._ParsedOperations, indices: range, cache: dict[int, Operation | InlineImage]
+    ) -> None:
+        self.native, self.indices, self.cache = native, indices, cache
+
+    @overload
+    def __getitem__(self, index: int) -> Operation | InlineImage: ...
+    @overload
+    def __getitem__(self, index: slice) -> _ParsedItems: ...
+    def __getitem__(self, index: int | slice) -> Operation | InlineImage | _ParsedItems:
+        if isinstance(index, slice):
+            return _ParsedItems(self.native, self.indices[index], self.cache)
+        if not hasattr(type(index), "__index__"):
+            msg = f"tuple indices must be integers or slices, not {type(index).__name__}"
+            raise TypeError(msg)
+        offset = operator.index(index)
+        try:
+            at = self.indices[offset]
+        except IndexError:
+            # Preserve the public tuple-backed sequence's overflow and bounds errors.
+            if not -sys.maxsize - 1 <= offset <= sys.maxsize:
+                msg = f"cannot fit '{type(index).__name__}' into an index-sized integer"
+            else:
+                msg = "tuple index out of range"
+            raise IndexError(msg) from None
+        return self._row(at)
+
+    def _row(self, at: int) -> Operation | InlineImage:
+        existing = self.cache.get(at)
+        if existing is not None:
+            return existing
+        entry = self.native.row(at)
+        if entry[0] == "i":
+            item: Operation | InlineImage = InlineImage(_entries(entry[1]), entry[2])
+        else:
+            item = _read_operation(_name_text(entry[1]), tuple(_value(value) for value in entry[2]))
+        object.__setattr__(item, "_source", entry[3])
+        return self.cache.setdefault(at, item)
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __iter__(self) -> Iterator[Operation | InlineImage]:
+        return (self._row(at) for at in self.indices)
 
 
 class Operations(Sequence["Operation | InlineImage"]):
@@ -134,8 +195,8 @@ class Operations(Sequence["Operation | InlineImage"]):
         if not isinstance(tail, bytes):
             msg = f"tail must be bytes: {type(tail).__name__}"
             raise TypeError(msg)
-        self._items = collected
-        self._tail = tail
+        self._items: tuple[Operation | InlineImage, ...] | _ParsedItems = collected
+        self._tail: bytes | None = tail
 
     @classmethod
     def parse(
@@ -163,6 +224,8 @@ class Operations(Sequence["Operation | InlineImage"]):
     @property
     def tail(self) -> bytes:
         """Return the bytes after the last operation."""
+        if self._tail is None:
+            self._tail = cast("_ParsedItems", self._items).native.tail()
         return self._tail
 
     def to_bytes(self) -> bytes:
@@ -177,8 +240,18 @@ class Operations(Sequence["Operation | InlineImage"]):
     ) -> bytes:
         """Serialize operations in Rust with F6 ``content_input_size`` accounting."""
         _validate_optional_positive_int("max_size", max_size)
-        encoded = [_encode_item(item) for item in self._items]
-        return _core.serialize_operations(encoded, self._tail, max_size, document)
+        if isinstance(self._items, _ParsedItems):
+            indices = self._items.indices
+            count = len(indices)
+            # Python ranges accept arbitrary precision steps. After slicing,
+            # only steps between two retained rows need to cross the boundary.
+            return self._items.native.serialize(
+                (indices.start if count else 0, indices.step if count > 1 else 1, count),
+                self._tail != b"",
+                max_size,
+                document,
+            )
+        return _core.serialize_operations([_encode_item(item) for item in self._items], self.tail, max_size, document)
 
     @overload
     def __getitem__(self, index: int) -> Operation | InlineImage: ...
@@ -187,7 +260,10 @@ class Operations(Sequence["Operation | InlineImage"]):
     def __getitem__(self, index: int | slice) -> Operation | InlineImage | Operations:
         """Return one operation, or the operations of a slice without the tail."""
         if isinstance(index, slice):
-            return Operations(self._items[index])
+            items = self._items[index]
+            if isinstance(items, _ParsedItems):
+                return _from_items(items, b"")
+            return Operations(items)
         return self._items[index]
 
     def __len__(self) -> int:
@@ -202,29 +278,35 @@ class Operations(Sequence["Operation | InlineImage"]):
         """Compare the operations and the tail."""
         if not isinstance(other, Operations):
             return NotImplemented
-        return self._items == other._items and self._tail == other._tail
+        return self is other or (
+            len(self) == len(other)
+            and all(left == right for left, right in zip(self, other, strict=True))
+            and self.tail == other.tail
+        )
 
     def __hash__(self) -> int:
         """Hash the operations and the tail."""
-        return hash((self._items, self._tail))
+        return hash((tuple(self._items), self.tail))
 
     def __repr__(self) -> str:
         """Return ``Operations(<count> operations)``."""
         return f"Operations({len(self._items)} operations)"
 
+    def __getstate__(self) -> tuple[object, dict[str, object]]:
+        """Preserve the original portable slot state, including for native snapshots."""
+        attributes, slots = cast("tuple[object, dict[str, object]]", object.__getstate__(self))
+        return attributes, {**slots, "_items": tuple(self._items), "_tail": self.tail}
 
-def _from_core(raw: tuple[list[Any], bytes]) -> Operations:
-    """Build Operations from the core's tagged operations."""
-    entries, tail = raw
-    items: list[Operation | InlineImage] = []
-    for entry in entries:
-        if entry[0] == "i":
-            item: Operation | InlineImage = InlineImage(_entries(entry[1]), entry[2])
-        else:
-            item = _read_operation(_name_text(entry[1]), tuple(_value(value) for value in entry[2]))
-        object.__setattr__(item, "_source", entry[3])
-        items.append(item)
-    return Operations(items, tail=tail)
+
+def _from_items(items: _ParsedItems, tail: bytes | None) -> Operations:
+    result = object.__new__(Operations)
+    result._items, result._tail = items, tail
+    return result
+
+
+def _from_core(raw: _core._ParsedOperations) -> Operations:
+    """Keep the owned Rust snapshot after closing or editing its source document."""
+    return _from_items(_ParsedItems(raw, range(len(raw)), {}), None)
 
 
 def _read_operation(operator: str, operands: tuple[Any, ...]) -> Operation:
@@ -320,6 +402,9 @@ def _freeze_value(value: Any, depth: int) -> Any:  # noqa: ANN401 - any operand.
 def _encode_item(item: Operation | InlineImage) -> tuple[Any, ...]:
     """Encode one operation or inline image for Rust serialization."""
     source = item._source  # noqa: SLF001 - the module's own records.
+    if isinstance(source, tuple) and isinstance(item, InlineImage):
+        before, after = source
+        return ("p", before, item.data, after)
     if source is not None:
         return ("r", source, isinstance(item, InlineImage))
     if isinstance(item, InlineImage):
