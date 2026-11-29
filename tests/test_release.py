@@ -608,7 +608,7 @@ def test_release_profile_size_optimizes_cold_crates_and_preserves_hot_paths() ->
 
     packages = release["package"]
     # The root cdylib drives fat LTO and symbol stripping; hot rasterizer, GEMM,
-    # PDF parsing/interpretation, and compression crates must stay speed-optimized.
+    # PDF parsing/interpretation, compression and bulk signature hashing must stay speed-optimized.
     for hot in (
         "pyropdf-python",
         "vello_cpu",
@@ -620,6 +620,7 @@ def test_release_profile_size_optimizes_cold_crates_and_preserves_hot_paths() ->
         "hayro-syntax",
         "flate2",
         "zlib-rs",
+        "sha2",
     ):
         assert packages.get(hot, {}).get("opt-level") not in {"s", "z"}, f"{hot} must remain speed-optimized"
     assert "*" not in packages
@@ -648,7 +649,6 @@ def test_release_profile_size_optimizes_cold_crates_and_preserves_hot_paths() ->
         "pkcs8",
         "aes-gcm",
         "aes",
-        "sha2",
         "quick-xml",
         "tiff",
         "gif",

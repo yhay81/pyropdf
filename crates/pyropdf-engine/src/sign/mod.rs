@@ -246,56 +246,86 @@ impl Placeholder {
         reserve: usize,
         budget: Option<&Budget>,
     ) -> Result<Self, Error> {
-        Self::find_with_prefix(
-            data,
-            PLACEHOLDER_PREFIX,
-            "/ByteRange ".len(),
-            " /Contents ".len(),
-            reserve,
-            budget,
-        )
-        .map_err(PlaceholderError::into_error)
+        let poll = || {
+            budget.map_or(Ok(()), |budget| {
+                budget.poll().map_err(PlaceholderError::Limit)
+            })
+        };
+        let result = if data.len() < 64 {
+            poll().map_err(PlaceholderError::into_error)?;
+            Self::find_with_prefix(
+                data,
+                PLACEHOLDER_PREFIX,
+                "/ByteRange ".len(),
+                " /Contents ".len(),
+                reserve,
+            )
+        } else {
+            let finder = memchr::memmem::Finder::new(PLACEHOLDER_PREFIX);
+            Self::scan(
+                data,
+                PLACEHOLDER_PREFIX.len(),
+                "/ByteRange ".len(),
+                " /Contents ".len(),
+                reserve,
+                |remaining| {
+                    for start in (0..remaining.len()).step_by(64 * 1024) {
+                        poll()?;
+                        let end = start
+                            .saturating_add(64 * 1024 + PLACEHOLDER_PREFIX.len() - 1)
+                            .min(remaining.len());
+                        if let Some(at) = finder.find(&remaining[start..end]) {
+                            return Ok(Some(start + at));
+                        }
+                    }
+                    Ok(None)
+                },
+                |zeros| zero_padding(zeros, poll),
+            )
+        };
+        result.map_err(PlaceholderError::into_error)
     }
 
+    // Tiny inputs can compare the literal directly, without building a vectorized searcher.
     fn find_with_prefix(
         data: &[u8],
         prefix: &[u8],
         byte_range_offset: usize,
         contents_label_len: usize,
         reserve: usize,
-        budget: Option<&Budget>,
+    ) -> Result<Self, PlaceholderError> {
+        Self::scan(
+            data,
+            prefix.len(),
+            byte_range_offset,
+            contents_label_len,
+            reserve,
+            |remaining| Ok(find_bytes(remaining, prefix)),
+            |zeros| Ok(zeros.iter().all(|&byte| byte == b'0')),
+        )
+    }
+
+    fn scan(
+        data: &[u8],
+        prefix_len: usize,
+        byte_range_offset: usize,
+        contents_label_len: usize,
+        reserve: usize,
+        find: impl Fn(&[u8]) -> Result<Option<usize>, PlaceholderError>,
+        is_padding: impl Fn(&[u8]) -> Result<bool, PlaceholderError>,
     ) -> Result<Self, PlaceholderError> {
         let digits = reserve.checked_mul(2).ok_or(PlaceholderError::Missing)?;
-        // A scalar comparison suffices for tiny buffers. Reuse a vectorized finder
-        // across all windows when scanning the saved PDF.
-        let finder = (data.len() >= 64).then(|| memchr::memmem::Finder::new(prefix));
         let mut found = None;
         let mut position = 0;
-        while position < data.len() {
-            if let Some(budget) = budget {
-                budget.poll().map_err(PlaceholderError::Limit)?;
-            }
-            let window_end = position.saturating_add(64 * 1024).min(data.len());
-            let overlap_end = window_end.saturating_add(prefix.len() - 1).min(data.len());
-            let window = &data[position..overlap_end];
-            let offset = match &finder {
-                Some(finder) => finder.find(window),
-                None => window
-                    .windows(prefix.len())
-                    .position(|candidate| candidate == prefix),
-            };
-            let Some(offset) = offset else {
-                position = window_end;
-                continue;
-            };
+        while let Some(offset) = find(&data[position..])? {
             let start = position + offset;
-            let open = start + prefix.len() - 1;
+            let open = start + prefix_len - 1;
             let close = open.checked_add(1).and_then(|n| n.checked_add(digits));
             let zeros = close.and_then(|close| data.get(open + 1..close));
             if let Some(close) = close
                 && data.get(close) == Some(&b')')
                 && let Some(zeros) = zeros
-                && zero_padding(zeros, budget)?
+                && is_padding(zeros)?
             {
                 if found.is_some() {
                     return Err(PlaceholderError::Multiple);
@@ -364,11 +394,31 @@ impl Placeholder {
     }
 }
 
-fn zero_padding(bytes: &[u8], budget: Option<&Budget>) -> Result<bool, PlaceholderError> {
-    for chunk in bytes.chunks(64 * 1024) {
-        if let Some(budget) = budget {
-            budget.poll().map_err(PlaceholderError::Limit)?;
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let limit = haystack.len().checked_sub(needle.len())?;
+    let first = *needle.first()?;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i] == first {
+            let mut j = 1;
+            while j < needle.len() && haystack[i + j] == needle[j] {
+                j += 1;
+            }
+            if j == needle.len() {
+                return Some(i);
+            }
         }
+        i += 1;
+    }
+    None
+}
+
+fn zero_padding(
+    bytes: &[u8],
+    mut poll: impl FnMut() -> Result<(), PlaceholderError>,
+) -> Result<bool, PlaceholderError> {
+    for chunk in bytes.chunks(64 * 1024) {
+        poll()?;
         if chunk.iter().any(|&byte| byte != b'0') {
             return Ok(false);
         }
@@ -533,7 +583,6 @@ mod kani_proofs {
                 "/ByteRange ".len(),
                 " /Contents ".len(),
                 reserve,
-                None,
             ),
             Err(PlaceholderError::Missing)
         );
@@ -543,7 +592,7 @@ mod kani_proofs {
         const SHORT: &[u8] = b"B[](";
         let buf = *b"B[](00)";
         assert_eq!(
-            Placeholder::find_with_prefix(&buf, SHORT, 1, 0, reserve, None),
+            Placeholder::find_with_prefix(&buf, SHORT, 1, 0, reserve),
             Err(PlaceholderError::Missing)
         );
     }
@@ -571,7 +620,7 @@ mod kani_proofs {
         buf[at] = b')';
 
         let data = &buf[..total];
-        let found = Placeholder::find_with_prefix(data, SHORT_PREFIX, 1, 0, reserve, None)
+        let found = Placeholder::find_with_prefix(data, SHORT_PREFIX, 1, 0, reserve)
             .expect("valid single placeholder");
         assert!(found.byte_range.start < found.byte_range.end);
         assert!(found.byte_range.end <= found.contents.start);
@@ -602,7 +651,7 @@ mod kani_proofs {
             b'B', b'[', b']', b'(', b')', sep, b'B', b'[', b']', b'(', b')',
         ];
         assert_eq!(
-            Placeholder::find_with_prefix(&buf, b"B[](", 1, 0, 0, None),
+            Placeholder::find_with_prefix(&buf, b"B[](", 1, 0, 0),
             Err(PlaceholderError::Multiple)
         );
     }
