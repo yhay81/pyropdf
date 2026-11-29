@@ -972,6 +972,8 @@ def _assert_gcm_page_matches_clear(
         assert len(page.content().items) == len(saved_page.content().items)
         if expected:
             with pytest.raises(pyropdf.LimitError):
+                saved_page.text(max_glyphs=1)
+            with pytest.raises(pyropdf.LimitError):
                 page.text(max_glyphs=1)
         return rendered
 
@@ -983,7 +985,8 @@ def test_gcm_engine_reference_pages(kind: str) -> None:
     source = (GCM_SOURCE if standard else RECIPIENT_ASSETS / "pyhanko-gcm.pdf").read_bytes()
     credential = "ownerpw" if standard else recipient("owner")
     paint = (0, 0, 255) if standard else (0, 0, 0)
-    with pyropdf.open(source) as doc:
+    edited_token = pyropdf.CancellationToken()
+    with pyropdf.open(source, limits=pyropdf.DocumentLimits(cancellation=edited_token)) as doc:
         with pytest.raises(pyropdf.EncryptedDocumentError):
             _ = doc.pages[0]
         assert doc.unlock(credential) is Access.OWNER
@@ -1018,6 +1021,13 @@ def test_gcm_engine_reference_pages(kind: str) -> None:
         }
         stream.write(original + b"BT /F1 7 Tf 3 23 Td (Source) Tj ET\n", filter=None)
         assert _assert_gcm_page_matches_clear(doc, "Source\n", paint, rotated=True) != rotated
+        # Cancel the next edited version before its first render or extraction.
+        stream.write(original + b"BT /F1 7 Tf 3 23 Td (Revised) Tj ET\n", filter=None)
+        edited_token.cancel()
+        for operation in (page.pixmap, page.text):
+            with pytest.raises(pyropdf.LimitError) as caught:
+                operation()
+            assert caught.value.code == "cancelled"
     token = pyropdf.CancellationToken()
     with pyropdf.open(source, limits=pyropdf.DocumentLimits(cancellation=token)) as cancelled_doc:
         assert cancelled_doc.unlock(credential) is Access.OWNER
