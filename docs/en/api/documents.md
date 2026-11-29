@@ -1328,7 +1328,9 @@ Return the given pages of the current version as JSON: each page's size and its 
 
 Page selection and extraction use one version even while another thread edits the document.
 With `provenance=True`, each element includes its contributing display locations and known
-PDF stream/operation indexes. The export charges 256 bytes plus UTF-8 text per source record
+PDF stream/operation indexes. A structure-tree block records its display box with an
+unresolved operator. Use `use_structure="never"` for geometric glyph evidence.
+The export charges 256 bytes plus UTF-8 text per source record
 against `max_size`. `to_chunks` also returns a reader for the captured version.
 
 The document is `{"pages": [...]}`, each page `{"index",

@@ -356,6 +356,26 @@ def test_json_and_chunks_preserve_structure_semantics_and_language_metadata() ->
         assert caught.value.code == "export_output_size"
 
 
+def test_tagged_retrieval_preserves_semantics_and_reports_unresolved_operators() -> None:
+    with pyropdf.open(_rich_tagged_pdf()) as doc:
+        plain = json.loads(doc.to_json(expand_abbreviations=True))["pages"][0]["elements"]
+        located = json.loads(doc.to_json(expand_abbreviations=True, provenance=True))["pages"][0]["elements"]
+        assert [{k: v for k, v in element.items() if k != "sources"} for element in located] == plain
+        for element in located:
+            (source,) = element["sources"]
+            assert source["kind"] == "unresolved"
+            assert source["operation"] is None
+            assert source["bbox"] == element["bbox"]
+        quotes = [
+            element
+            for chunk in doc.to_chunks(max_chars=8, provenance=True)
+            for element in chunk.elements
+            if element.kind == "blockquote"
+        ]
+        assert len(quotes) > 1
+        assert all(e.sources[0].text == e.text and e.sources[0].text_range == (0, len(e.text)) for e in quotes)
+
+
 @pytest.mark.parametrize("export", _EXPORTS)
 def test_tagged_export_keeps_one_version_while_writer_mutates_structure_and_content(
     export: Callable[[pyropdf.Document], object],

@@ -18,7 +18,7 @@ For a PDF containing directly drawn text, start with a returned chunk and read i
 import pyropdf
 
 with pyropdf.open("input.pdf") as doc:
-    chunks = doc.to_chunks(provenance=True)
+    chunks = doc.to_chunks(provenance=True, use_structure="never")
 source = next(
     source for chunk in chunks for element in chunk.elements
     for source in element.sources if source.operation is not None
