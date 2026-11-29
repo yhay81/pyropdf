@@ -7,6 +7,29 @@ description: pyropdf API 背后的核心模型——显示坐标、版本、句�
 
 pyropdf 将所有编辑保存在同一个版本化对象存储中，并以显示坐标统一呈现每一页。以下六条规则概括了 API 的行为方式；文末的[操作对照表](#choosing-the-operation-for-a-task)列出了各类常见任务对应的入口。
 
+## 从检索结果追溯原始操作 {#trace-a-retrieval-result-to-its-source}
+
+对于直接绘制文本的 PDF，可以从返回的文本块追溯到内容流中显示这些文字的操作。
+
+```python
+import pyropdf
+
+with pyropdf.open("input.pdf") as doc:
+    chunks = doc.to_chunks(provenance=True, use_structure="never")
+source = next(
+    source for chunk in chunks for element in chunk.elements
+    for source in element.sources if source.operation is not None
+)
+operation = source.resolve()
+assert operation is not None
+print(source.page, source.page_xref, source.bbox, source.stream, source.operation)
+print(operation.operator, operation.operands)
+```
+
+页索引和操作索引均从 0 开始，对应于 `source.version` 保留的不可变版本。即使文档已被编辑或关闭，`source.resolve()` 仍能从该版本读取原始操作。`version.same_as(other)` 可比较两个导出结果是否来自同一版本，包括尚未提交的编辑。文本元素合并或拆分后，仍然保留各字形在显示坐标系中的位置。若一个字形映射到多个 Unicode 字符，而拆分点落在这些字符之间，各部分均保留该字形的原始边界框。
+
+`kind="inferred"` 表示排版时推断出的空格或表格结构。对于嵌套 Form 或批注外观中的字形，如果解释器无法确定绘制操作，结果会保留显示边界框，并标记为 `kind="unresolved"`。绘制的图像会保留已知的图像对象编号。此导出直接从 PDF 中提取内容，不运行 OCR。`doc.to_json(provenance=True)` 可序列化这些位置和索引。如果已确定 PDF 操作，`operation_sha256` 标识其原始存储字节，包括原有的拼写和空白。Python 返回的文本块还提供读取该版本的接口。
+
 ## 显示坐标 {#display-coordinates}
 
 API 中的所有矩形与坐标点——包括单词与搜索命中框、批注矩形、`clip` 以及页面边界框——均采用**显示坐标**：单位为 1/72 英寸（磅，point），原点位于可见页面左上角，`y` 轴向下递增。可见页面即经 MediaBox 裁剪后的 CropBox 并应用页面旋转的结果，因此 `page.rect` 始终为 `(0, 0, width, height)`，与 PDF 查看器显示的尺寸完全一致。
