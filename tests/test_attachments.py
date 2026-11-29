@@ -1357,6 +1357,10 @@ def test_attachment_index_reuses_one_walk_and_keeps_the_original_slots() -> None
         held = doc.attachments["x"]
         assert "\udfff" not in doc.attachments
         assert _core.catalog_index_computations(core) == 1
+        # Exports close their private version-pinned reader and leave the source index usable.
+        doc.markdown(pages=[])
+        assert doc.attachments["x"] == held
+        assert _core.catalog_index_computations(core) == 1
         # Editing the payload dictionary also proves that indexing never recorded a read of it.
         doc.objects[8]["Subtype"] = pyropdf.Name("PDF")
         assert doc.attachments["z"].filename == "shared"

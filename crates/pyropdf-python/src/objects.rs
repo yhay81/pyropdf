@@ -550,6 +550,7 @@ pub fn attachment_reader(document: &_Document) -> PyResult<_Document> {
         let (version, memo) = crate::catalog_index::version_and_memo(document)?;
         let mut reader = document.import_source(version, document.budget());
         reader.catalog_trees = Arc::clone(memo);
+        reader.borrows_catalog_trees = true;
         Ok(reader)
     })?
 }

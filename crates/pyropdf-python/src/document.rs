@@ -86,6 +86,8 @@ pub struct _Document {
     fallback: RwLock<Fallback>,
     /// Catalog name trees, shared with private, version-pinned attachment readers.
     pub(crate) catalog_trees: crate::catalog_index::CatalogMemo,
+    /// A private reader borrows the owner's committed or draft memo until it is dropped.
+    pub(crate) borrows_catalog_trees: bool,
     /// Catalog reads of uncommitted edits cannot displace the committed indexes.
     pub(crate) draft_catalog_trees: crate::catalog_index::CatalogMemo,
     /// The reverse-reference index of the latest version that a structural
@@ -162,6 +164,7 @@ impl _Document {
             draft_preflight: pyropdf_engine::bridge::PreflightCache::default(),
             fallback: RwLock::new(Fallback::default()),
             catalog_trees: Arc::new(Memo::new(2)),
+            borrows_catalog_trees: false,
             draft_catalog_trees: Arc::new(Memo::new(2)),
             references: pyropdf_store::refs::Cache::new(),
             history: Arc::new(history),
@@ -242,7 +245,9 @@ impl _Document {
         self.bridge.clear();
         self.preflight.clear();
         self.draft_preflight.clear();
-        self.catalog_trees.clear();
+        if !self.borrows_catalog_trees {
+            self.catalog_trees.clear();
+        }
         self.draft_catalog_trees.clear();
         self.references.clear();
     }
