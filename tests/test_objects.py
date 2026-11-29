@@ -30,7 +30,7 @@ import pikepdf
 import pytest
 
 import pyropdf
-from pyropdf import Array, Dictionary, Name, Real, Stream, String
+from pyropdf import Array, Dictionary, Name, Real, Stream, String, _core
 
 REAL_WORLD = Path(__file__).parent / "assets" / "real_world"
 
@@ -147,6 +147,80 @@ def test_objects_mapping() -> None:
         doc.objects[2**40]
     with pytest.raises(TypeError):
         doc.objects["1"]  # ty: ignore[invalid-argument-type]
+
+
+def test_dictionary_membership_checks_raw_keys_without_enumerating_or_resolving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = pyropdf.open(
+        build_raw_pdf(
+            {
+                1: "<< /Type /Catalog /Pages 2 0 R >>",
+                2: "<< /Type /Pages /Count 0 /Kids [] >>",
+                3: "<< /Empty null /Space#20key 17 /Byte#FF 3 /Broken 99 0 R /Stale 2 1 R /Self 4 0 R >>",
+                4: "4 0 R",
+                5: "<< /Length 0 /Broken 99 0 R /Empty null >>\nstream\n\nendstream",
+            }
+        )
+    )
+    dictionary, stream = document.objects[3], document.objects[5]
+
+    def unexpected(*_: object) -> None:
+        pytest.fail("membership attempted to enumerate the keys or read the value")
+
+    monkeypatch.setattr(_core, "object_keys", unexpected)
+    monkeypatch.setattr(_core, "object_get", unexpected)
+    for container in (dictionary, stream):
+        assert "Broken" in container
+        assert Name("Empty") in container
+        assert "empty" not in container
+        assert 1 not in container
+        assert b"Empty" not in container
+        with pytest.raises(ValueError, match="leading slash"):
+            _ = "/Empty" in container
+    assert "Self" in dictionary
+    assert "Stale" in dictionary
+    assert "Space key" in dictionary
+    assert "Byte\udcff" in dictionary
+    assert "Length" in stream
+    assert not document.history.steps
+
+
+def test_dictionary_membership_observes_edits_rollback_and_handle_lifetime() -> None:
+    document = _two_pages()
+    trailer = document.trailer
+    trailer["Extra"] = [{"Present": None}]
+    child = trailer["Extra"][0]
+    assert Name("Root") in trailer
+    assert "Present" in child
+
+    with document.transaction("update keys"):
+        child["Added"] = 3
+        assert "Added" in child
+        del child["Present"]
+        assert "Present" not in child
+    document.history.undo()
+    assert "Added" not in child
+    assert "Present" in child
+
+    with pytest.raises(ValueError, match="rollback"), document.transaction("temporary"):  # noqa: PT012
+        del trailer["Extra"]
+        assert "Extra" not in trailer
+        with pytest.raises(pyropdf.StaleObjectError):
+            _ = "Present" in child
+        msg = "rollback"
+        raise ValueError(msg)
+    assert "Present" in child
+    number = document.objects.add({"Another": True})
+    indirect = document.objects[number]
+    assert "Another" in indirect
+    document.history.undo()
+    with pytest.raises(pyropdf.StaleObjectError):
+        _ = "Another" in indirect
+    document.close()
+    assert None not in child
+    with pytest.raises(pyropdf.DocumentClosedError):
+        _ = "Present" in child
 
 
 def test_dictionary_writes_take_effect_immediately() -> None:

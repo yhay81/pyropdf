@@ -426,7 +426,8 @@ class Dictionary(_Handle, MutableMapping[str, Any]):
         """Return whether ``key`` is present, without resolving its value."""
         if not isinstance(key, str):
             return False
-        return _key(key) in _core.object_keys(self._core(), self._root, list(self._path))
+        raw = _key(key)
+        return _core.object_contains_key(self._core(), self._root, list(self._path), raw)
 
 
 class Stream(Dictionary):
