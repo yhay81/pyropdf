@@ -56,7 +56,7 @@ pub fn page_content(
             (number, generation),
             kinds,
             (annotations, clip, max_elements),
-            |content| Ok(content.clone()),
+            |content, _| Ok(content.clone()),
         )?;
         let columns = PathColumns::new(&content, limits);
         let mut items = Vec::new();
@@ -110,7 +110,7 @@ pub fn page_paths(
             (number, generation),
             (false, true, false),
             (annotations, clip, max_elements),
-            |content| Ok(PathColumns::new(content, limits)),
+            |content, _| Ok(PathColumns::new(content, limits)),
         )
     })?
 }
@@ -165,13 +165,13 @@ pub fn cluster_path_boxes(
 /// `(number, generation)`, interpreting the page with `(annotations, clip,
 /// max_elements)` where the memo holds no content that fits, with the GIL
 /// released throughout.
-fn with_content<T: Send>(
+pub(crate) fn with_content<T: Send>(
     py: Python<'_>,
     source: PageSource<'_>,
     (number, generation): (u32, u16),
     kinds: (bool, bool, bool),
     (annotations, clip, max_elements): (bool, Option<BBox>, Option<u64>),
-    then: impl FnOnce(&PageContent) -> PyResult<T> + Send,
+    then: impl FnOnce(&PageContent, &pyropdf_store::budget::Budget) -> PyResult<T> + Send,
 ) -> PyResult<T> {
     let document = source.document();
     let budget = document.call_budget(&[(LimitCode::ContentElementCount, max_elements)])?;
@@ -255,6 +255,6 @@ fn with_content<T: Send>(
                 "the memo holds another kind of result for this page",
             ));
         };
-        then(content)
+        then(content, &budget)
     })
 }

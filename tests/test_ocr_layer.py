@@ -28,6 +28,8 @@ import pyropdf
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
 
+    from pyropdf._core import _OperationBudget
+
 
 def ocr_words(entries: Iterable[tuple[float, float, float, float, str]]) -> Iterator[pyropdf.OcrWord]:
     """Yield an OCR record for each ``(x0, y0, x1, y1, text)`` entry, lazily, as another engine would."""
@@ -401,6 +403,34 @@ def test_ocr_layer_hybrid_words_deduplicates_native_text_and_is_idempotent() -> 
     assert document.to_bytes() == after_first
 
 
+def test_hybrid_words_deduplicate_an_annotation_appearance_and_the_previous_ocr_layer() -> None:
+    appearance = "BT /F1 15 Tf 5 14 Td (Overlay) Tj ET"
+    document = pyropdf.open(
+        build_raw_pdf(
+            {
+                1: "<< /Type /Catalog /Pages 2 0 R >>",
+                2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [4 0 R] >>",
+                4: "<< /Type /Annot /Subtype /Stamp /Rect [20 20 130 70] /F 4 /AP << /N 5 0 R >> >>",
+                5: (
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 110 50] /Resources << /Font << /F1 6 0 R >> >>"
+                    f" /Length {len(appearance)} >>\nstream\n{appearance}\nendstream"
+                ),
+                6: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            }
+        )
+    )
+    page = document.pages[0]
+    assert not any(isinstance(item, pyropdf.TextRun) for item in page.content(annotations=False))
+    (run,) = (item for item in page.content(annotations=True) if isinstance(item, pyropdf.TextRun))
+    assert run.text == "Overlay"
+    duplicate = pyropdf.OcrWord(text="Duplicate", bbox=run.bbox, confidence=0.9)
+    (new,) = ocr_words([(149, 52, 184, 64, "New")])
+
+    assert page.apply_ocr(mode="hybrid", words=[duplicate, new]) == [new]
+    assert page.apply_ocr(mode="hybrid", words=[duplicate, new]) == []
+
+
 def test_ocr_layer_hybrid_words_ignores_invisible_non_ocr_text() -> None:
     stream = "BT /F1 12 Tf 3 Tr 50 140 Td (Placeholder) Tj ET"
     document = pyropdf.open(build_text_pdf(stream))
@@ -409,3 +439,54 @@ def test_ocr_layer_hybrid_words_ignores_invisible_non_ocr_text() -> None:
 
     assert page.apply_ocr(words=[word], mode="hybrid") == [word]
     assert "Recognized" in page.text()
+
+
+@pytest.mark.parametrize(
+    ("mode", "fill_alpha", "stroke_alpha", "covers_word"),
+    [(0, 0, 1, False), (1, 1, 0, False), (1, 0, 1, True), (2, 0, 1, True), (2, 1, 0, True), (2, 0, 0, False)],
+)
+def test_hybrid_word_filter_uses_the_opacity_of_the_painted_ink(
+    mode: int,
+    fill_alpha: int,
+    stroke_alpha: int,
+    covers_word: bool,  # noqa: FBT001 - expected result of the parametrized case.
+) -> None:
+    document = pyropdf.open(build_text_pdf(f"/Alpha gs BT /F1 12 Tf {mode} Tr 72 700 Td (Hello) Tj ET"))
+    page = document.pages[0]
+    page.obj["Resources"]["ExtGState"] = {"Alpha": {"ca": fill_alpha, "CA": stroke_alpha}}
+    word = pyropdf.OcrWord(text="Read", bbox=_hello_doc().pages[0].words()[0].bbox, confidence=1.0)
+
+    assert page.apply_ocr(mode="hybrid", words=[word]) == ([] if covers_word else [word])
+
+
+def test_external_hybrid_words_preserve_order_and_duplicates_without_python_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = _hello_doc()
+    page = document.pages[0]
+    native = page.words()[0]
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("filtering external OCR candidates materialized public page content")
+
+    monkeypatch.setattr(pyropdf.Page, "content", unexpected)
+    covered = pyropdf.OcrWord(text="Covered", bbox=native.bbox, confidence=1.0)
+    first, second = ocr_words([(300, 340, 380, 360, "Lower"), (300, 300, 380, 320, "Upper")])
+    assert page.apply_ocr(words=[first, covered, second, first], mode="hybrid") == [first, second, first]
+
+
+def test_hybrid_analysis_charges_content_before_clip_and_refuses_before_edit() -> None:
+    document = _hello_doc()
+    page = document.pages[0]
+    before = document.to_bytes()
+    candidate = pyropdf.OcrWord(text="New", bbox=pyropdf.Rect(300, 300, 350, 320), confidence=1.0)
+
+    def read(operation: _OperationBudget) -> None:
+        # The native glyphs all lie outside this clip, but interpretation still counts them.
+        operation.charge("content_element_count", 262_144)
+        page.apply_ocr(words=[candidate], mode="hybrid", clip=candidate.bbox)
+
+    with pytest.raises(pyropdf.LimitError) as caught:
+        pyropdf._core.read_operation(document._core(), read)  # noqa: SLF001
+    assert caught.value.code == "content_element_count"
+    assert document.to_bytes() == before
