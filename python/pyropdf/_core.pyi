@@ -439,6 +439,18 @@ class _DeviceCurve:
     def evaluate(self, k: float, /) -> float | None: ...
 
 def device_curve(document: _Document, root: tuple[int, int], path: list[bytes | int], /) -> _DeviceCurve | None: ...
+def inline_color_codes(operation: _OperationBudget, data: bytes, pixels: int, /) -> bytes: ...
+def recolor_inline_image(
+    operation: _OperationBudget,
+    data: bytes,
+    pixels: int,
+    source: str,
+    target: str,
+    palette: bytes | None,
+    black: _DeviceCurve | None,
+    removal: _DeviceCurve | None,
+    /,
+) -> bytes | None: ...
 def recolor_samples(
     document: _Document,
     pixmap: Pixmap,

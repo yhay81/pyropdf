@@ -1,0 +1,30 @@
+{
+  "python": "3.11.18",
+  "platform": "macOS-27.2-arm64-arm-64bit",
+  "size": [
+    256,
+    256
+  ],
+  "two_colors": {
+    "thread_cpu_ms": [
+      8.390042,
+      14.37625,
+      9.745042,
+      10.831167,
+      13.161666
+    ],
+    "median_ms": 10.831167,
+    "gray_sha256": "e526b40a1ff016ece83408302937422c0a80aca520bee770448101aadf98bf01"
+  },
+  "65536_colors": {
+    "thread_cpu_ms": [
+      164.300208,
+      175.739833,
+      167.943875,
+      180.821625,
+      154.77275
+    ],
+    "median_ms": 167.943875,
+    "gray_sha256": "1a3fbd2e61cf34ab03f85bbd1760a4c4bfceb53b493e3f101297d7aa2f5a61c7"
+  }
+}
