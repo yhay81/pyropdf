@@ -372,8 +372,8 @@ back to an ephemeral, F6-budgeted in-memory unencrypted copy *only* for
 already-authenticated documents whose encryption mode pinned hayro-syntax
 cannot open directly: ISO/TS 32003 AES-GCM (#968), legacy pre-V5
 public-key recipients (#937), explicit legacy `/Crypt` stream filters or
-independently keyed recipient streams (#993), and non-UTF-8 R2–R4 byte
-passwords (#1043). Streams that the authenticated recipient cannot decrypt
+independently keyed recipient streams (#993), and non-ASCII or non-UTF-8
+R2–R4 byte passwords (#1043, hayro#1914). Streams that the authenticated recipient cannot decrypt
 remain omitted in the bridged view, the store's `Version` and saved bytes
 stay untouched, and standard UTF-8 password and single-key V5 recipient
 PDFs keep the zero-decrypt path above. This fallback is removed once
