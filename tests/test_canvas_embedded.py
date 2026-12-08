@@ -1502,6 +1502,19 @@ def test_colr_glyphs_draw_in_colour_in_hayro(colr: pyropdf.Font) -> None:
         assert drawn.text().strip() == "AB"
 
 
+@pytest.mark.parametrize("panel_x", [0, 64], ids=["direct", "luminosity-mask"])
+def test_radial_gradient_extension_preserves_interior_samples(panel_x: int) -> None:
+    fixture = Path(__file__).resolve().parents[1] / "evidence/colr-glyphs/rendering-fixtures/radial-gradient.pdf"
+    with pyropdf.open(fixture) as document:
+        pixels = document.pages[0].pixmap(dpi=72)
+    # Each pair of 32-point panels differs only in /Extend. All probes lie between the two circles.
+    interior = (6, 25, 26)
+    extended = [pixels.pixel(panel_x + x, 15) for x in interior]
+    unextended = [pixels.pixel(panel_x + 32 + x, 15) for x in interior]
+    assert 0 < unextended[1][0] < unextended[2][0] < 255
+    assert extended == unextended
+
+
 def test_colr_v1_paints_draw_within_the_tolerance_of_the_reference(paints: pyropdf.Font) -> None:
     document, page = _colr_page(paints, COLR_PAINTED)
 
