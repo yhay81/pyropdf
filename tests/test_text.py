@@ -20,18 +20,24 @@ from test_content import build_raw_pdf
 import pyropdf
 
 
-def _to_unicode(mappings: dict[int, str]) -> str:
-    """Return a ToUnicode CMap that maps one-byte codes to text."""
-    entries = "\n".join(f"<{code:02X}> <{text.encode('utf-16-be').hex().upper()}>" for code, text in mappings.items())
+def _to_unicode(mappings: dict[int, str] | str) -> str:
+    """Return a one-byte ToUnicode CMap from a mapping or explicit CMap commands."""
+    if isinstance(mappings, str):
+        commands = mappings
+    else:
+        entries = "\n".join(
+            f"<{code:02X}> <{text.encode('utf-16-be').hex().upper()}>" for code, text in mappings.items()
+        )
+        commands = f"{len(mappings)} beginbfchar\n{entries}\nendbfchar"
     return (
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap "
         "/CMapName /Test def 1 begincodespacerange <00> <FF> endcodespacerange "
-        f"{len(mappings)} beginbfchar\n{entries}\nendbfchar endcmap "
+        f"{commands} endcmap "
         "CMapName currentdict /CMap defineresource pop end end"
     )
 
 
-def build_text_pdf(*streams: str, to_unicode: dict[int, str] | None = None) -> bytes:
+def build_text_pdf(*streams: str, to_unicode: dict[int, str] | str | None = None) -> bytes:
     """Build 612 by 792 pages, one per stream, that draw with Helvetica as /F1."""
     font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica"
     first = 5 + len(streams)
@@ -435,6 +441,31 @@ def test_type3_glyphs_read_by_the_advance_that_their_font_gives(em: int) -> None
     # leave a gap as wide as a space between these glyphs.
     assert _type3_page("BT /T3 24 Tf 20 50 Td <4142> Tj ET", em).text().strip() == "AB"
     assert _type3_page("BT /T3 24 Tf 20 50 Td [<41> -1500 <42>] TJ ET", em).text().strip() == "A B"
+
+
+@pytest.mark.parametrize(
+    "mappings",
+    [
+        pytest.param("3 beginbfchar <41> <03A9> <42> <> <43> <03B4> endbfchar", id="bfchar"),
+        pytest.param(
+            "2 beginbfchar <41> <03A9> <43> <03B4> endbfchar 1 beginbfrange <42> <42> <> endbfrange",
+            id="range-string",
+        ),
+        pytest.param("1 beginbfrange <41> <43> [<03A9> <> <03B4>] endbfrange", id="range-array"),
+    ],
+)
+def test_empty_unicode_destination_preserves_the_other_mappings(mappings: str) -> None:
+    content = "BT /F1 20 Tf 72 700 Td (AC) Tj ET"
+    original = build_text_pdf(content, to_unicode=mappings)
+    doc = pyropdf.open(original)
+    assert doc.pages[0].text().strip() == "Ωδ"
+    doc.catalog["Lang"] = "el"
+    for incremental in (False, True):
+        result = doc.to_bytes(incremental=incremental)
+        if incremental:
+            assert result.startswith(original)
+        reopened = pyropdf.open(result)
+        assert reopened.text().strip() == "Ωδ"
 
 
 def test_document_text_applies_the_options_to_every_page() -> None:
