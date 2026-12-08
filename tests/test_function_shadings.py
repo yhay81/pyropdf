@@ -445,3 +445,55 @@ def test_shared_edge_of_free_form_triangles_has_no_seam() -> None:
         for y in range(1, 63):
             for x in range(1, 63):
                 assert abs(pixels[y * stride + x * channels] - x * 255 / 64) <= 7
+
+
+@pytest.mark.parametrize("size", [16_777_220, 50_000_000])
+def test_sampled_function_with_more_than_2_to_24_samples_renders_at_domain_end(size: int) -> None:
+    doc = _document()
+    fn = doc.objects[
+        doc.objects.add_stream(
+            b"\x80" * size,
+            {
+                "FunctionType": 0,
+                "Domain": [0, 1],
+                "Range": [0, 1],
+                "Size": [size],
+                "BitsPerSample": 8,
+            },
+            filter="FlateDecode",
+        )
+    ]
+    shading = typed.ShadingType2.create(
+        doc,
+        {
+            "ShadingType": 2,
+            "ColorSpace": Name("DeviceGray"),
+            "Coords": [0, 32, 60, 32],
+            "Extend": [True, True],
+            "Function": fn,
+        },
+    )
+    _pattern(doc, shading)
+    base = doc.to_bytes()
+    if size == 50_000_000:
+        with (
+            pyropdf.open(base, limits=pyropdf.DocumentLimits.web()) as bounded,
+            pytest.raises(pyropdf.LimitError, match="fuel"),
+        ):
+            bounded.pages[0].pixmap()
+        stride, pixels = _hayro(base)
+        channels = stride // 64
+        offset = 32 * stride + 62 * channels
+        assert list(pixels[offset : offset + 3]) == pytest.approx([128, 128, 128], abs=2)
+        return
+    _levels(base, lambda _: 0x80 / 255)
+    for incremental in (False, True):
+        kept = pyropdf.open(base)
+        kept.catalog["Marker"] = True
+        saved = kept.to_bytes(incremental=incremental)
+        if incremental:
+            assert saved.startswith(base)
+        stride, pixels = _hayro(saved)
+        channels = stride // 64
+        offset = 32 * stride + 62 * channels
+        assert list(pixels[offset : offset + 3]) == pytest.approx([128, 128, 128], abs=2)
