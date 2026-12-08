@@ -323,13 +323,6 @@ fn predict<'b>(
         .checked_mul(bits)
         .ok_or_else(|| Error::malformed("predictor row too large"))?;
     let pixel_bits = colors * bits; // columns is positive and row_bits fits
-    // The project's current hayro-syntax pin uses a u8 for pixel width and
-    // loses the next TIFF row's boundary after partially filled bytes (#982).
-    if pixel_bits > usize::from(u8::MAX) || (predictor == 2 && !row_bits.is_multiple_of(8)) {
-        return Err(Error::malformed(
-            "the current decoder cannot round-trip this predictor row layout",
-        ));
-    }
     let width = row_bits.div_ceil(8);
     if data.is_empty() {
         budget.check(LimitCode::StreamDataSize, width as u64)?;
@@ -358,11 +351,10 @@ fn predict<'b>(
             budget.poll()?;
         }
     } else {
-        // Each PNG row carries the actual filter tag (7.4.4.4). The pin
-        // mishandles a filtered final partial pixel, so use None for those
-        // rows. This retains every input byte, including padding.
+        // Each PNG row carries its filter tag (7.4.4.4), including rows
+        // that end partway through the final byte stride.
         let stride = pixel_bits.div_ceil(8);
-        let tag = if predictor == 15 || !width.is_multiple_of(stride) {
+        let tag = if predictor == 15 {
             0
         } else {
             u8::try_from(predictor - 10).expect("PNG filter")

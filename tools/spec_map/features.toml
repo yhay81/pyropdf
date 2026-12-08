@@ -26,7 +26,6 @@ clause = "7.4.4"
 description = "The FlateDecode filter: zlib-compressed stream data."
 objects = []
 interpret = { status = "n/a", reason = "7.4: a filter only encodes the data of a stream, whose decoded data Read covers." }
-edit = { status = "partial", missing = "The current decoder cannot round-trip TIFF Predictor 2 rows ending in a partial byte or predictor pixels wider than 255 bits.", milestone = "Phase 4: Specification" }
 
 [features.page-tree]
 clause = "7.7.3"
@@ -320,10 +319,6 @@ interpret = { status = "n/a", reason = "7.4: a filter only encodes the data of a
 clause = "7.4.4"
 description = "The LZWDecode filter: LZW-compressed stream data, with its predictors."
 objects = ["FilterLZWDecode"]
-read = { status = "partial", missing = "The pinned reader misreads packed TIFF row boundaries, some externally filtered partial PNG pixel strides, and pixels wider than 255 bits.", milestone = "Phase 4: Specification" }
-interpret = { status = "partial", missing = "Content with ordinary LZW data renders, but the pinned decoder cannot supply correct samples for the remaining packed or wide predictor layouts.", milestone = "Phase 4: Specification" }
-create = { status = "partial", missing = "The stream writer refuses TIFF Predictor 2 rows ending in a partial byte or predictor pixels wider than 255 bits until they round-trip in the pinned reader.", milestone = "Phase 4: Specification" }
-edit = { status = "partial", missing = "The stream editor refuses TIFF Predictor 2 rows ending in a partial byte or predictor pixels wider than 255 bits until they round-trip in the pinned reader.", milestone = "Phase 4: Specification" }
 
 [features.run-length-filter]
 clause = "7.4.5"

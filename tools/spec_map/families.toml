@@ -63,14 +63,6 @@ features = [
 dimensions = ["interpret"]
 behavior = "Apply and verify redaction annotations over text, paths and images, using item provenance for destructive removal."
 
-[families.predictor-rows]
-tracker = 252
-issue = 982
-title = "Round-trip packed and wide predictor rows after adopting the hayro fix"
-features = ["flate-filter", "lzw-filter"]
-dimensions = ["read", "interpret", "create", "edit"]
-behavior = "Adopt the released row-local decoder through #603, then verify partially filled TIFF rows, externally filtered partial PNG pixel strides and predictor pixels wider than 255 bits in independent save and render controls."
-
 [families.tagged-form-reading]
 tracker = 253
 issue = 989

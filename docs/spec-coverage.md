@@ -30,10 +30,10 @@ conformance needs evidence for that combination. Use specific feature rows for a
 
 | Dimension | engine | n/a | non-goal | partial | planned | done |
 | --- | --- | --- | --- | --- | --- | --- |
-| read | 0 | 0 | 0 | 1 | 0 | 837 |
-| interpret | 11 | 19 | 0 | 3 | 1 | 804 |
-| create | 0 | 0 | 28 | 1 | 0 | 809 |
-| edit | 0 | 0 | 0 | 3 | 0 | 835 |
+| read | 0 | 0 | 0 | 0 | 0 | 838 |
+| interpret | 11 | 19 | 0 | 2 | 1 | 805 |
+| create | 0 | 0 | 28 | 0 | 0 | 810 |
+| edit | 0 | 0 | 0 | 1 | 0 | 837 |
 | preserve | 0 | 0 | 0 | 0 | 0 | 838 |
 
 ## Clauses
@@ -44,7 +44,7 @@ conformance needs evidence for that combination. Use specific feature rows for a
 | 7.3 | Objects | `basic-objects` | 1 done | 1 n/a | 1 done | 1 done | 1 done |
 | 7.4.2 | ASCIIHexDecode filter | `asciihex-filter` | 1 done | 1 n/a | 1 done | 1 done | 1 done |
 | 7.4.3 | ASCII85Decode filter | `ascii85-filter` | 1 done | 1 n/a | 1 done | 1 done | 1 done |
-| 7.4.4 | LZWDecode and FlateDecode filters | `flate-filter`, `lzw-filter` | 1 done, 1 partial | 1 n/a, 1 partial | 1 done, 1 partial | 2 partial | 2 done |
+| 7.4.4 | LZWDecode and FlateDecode filters | `flate-filter`, `lzw-filter` | 2 done | 1 done, 1 n/a | 2 done | 2 done | 2 done |
 | 7.4.5 | RunLengthDecode filter | `run-length-filter` | 1 done | 1 n/a | 1 done | 1 done | 1 done |
 | 7.4.6 | CCITTFaxDecode filter | `ccitt-fax-filter` | 1 done | 1 n/a | 1 done | 1 done | 1 done |
 | 7.4.7 | JBIG2Decode filter | `jbig2-filter` | 1 done | 1 n/a | 1 done | 1 done | 1 done |
@@ -247,7 +247,7 @@ conformance needs evidence for that combination. Use specific feature rows for a
 
 ## Unfinished work by milestone
 
-20 unfinished cells in 838 features: 11 engine, 8 partial, 1 planned. Each cell names its family and issue in `docs/spec-map.json`. The `work` index lists the exact feature IDs for each dimension, including every standalone Arlington row.
+15 unfinished cells in 838 features: 11 engine, 3 partial, 1 planned. Each cell names its family and issue in `docs/spec-map.json`. The `work` index lists the exact feature IDs for each dimension, including every standalone Arlington row.
 
 Find a feature in the JSON, follow its dimension's `issue`, and check that issue's blocked-by links. For example, `optional-content.interpret` leads to the upstream visibility task. Run `python3 tools/spec_map/generate.py --check --live-owners` to verify current tasks and list their open dependencies. Use `python3 tools/next_work.py` for current claims and ready work.
 
@@ -306,9 +306,7 @@ No unfinished specification-map cells assigned.
 
 Milestone [#252](https://github.com/yhay81/pyropdf/issues/252).
 
-- [#982](https://github.com/yhay81/pyropdf/issues/982) Round-trip packed and wide predictor rows after adopting the hayro fix. Adopt the released row-local decoder through #603, then verify partially filled TIFF rows, externally filtered partial PNG pixel strides and predictor pixels wider than 255 bits in independent save and render controls.
-    - read, interpret, create — `lzw-filter`.
-    - edit — `flate-filter`, `lzw-filter`.
+No unfinished specification-map cells assigned.
 
 ### 253 Understanding
 

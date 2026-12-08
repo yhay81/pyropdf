@@ -965,15 +965,15 @@ def test_unsupported_predictor_layout_leaves_existing_stream_untouched() -> None
     doc = pyropdf.Document()
     stream = doc.objects[doc.objects.add_stream(b"keep")]
     before = doc.to_bytes()
-    with pytest.raises(pyropdf.PdfError, match="row layout"):
+    with pytest.raises(pyropdf.PdfError, match="complete predictor rows"):
         stream.write(
-            bytes.fromhex("25009b801100"),
+            bytes.fromhex("25009b8011"),
             filter="LZWDecode",
             decode_parms={"Predictor": 2, "Colors": 3, "Columns": 3, "BitsPerComponent": 1},
         )
-    with pytest.raises(pyropdf.PdfError, match="row layout"):
+    with pytest.raises(pyropdf.PdfError, match="complete predictor rows"):
         stream.write(
-            bytes(64),
+            bytes(63),
             filter="FlateDecode",
             decode_parms={"Predictor": 12, "Colors": 16, "Columns": 1, "BitsPerComponent": 16},
         )

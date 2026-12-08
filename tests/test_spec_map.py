@@ -375,9 +375,16 @@ def test_work_index_accounts_for_all_unfinished_cells_in_both_directions() -> No
 
 def test_an_unassigned_cell_prevents_generation(tmp_path: Path) -> None:
     root = copy_root(tmp_path)
-    path = root / FEATURES.with_name("families.toml")
+    path = root / FEATURES
     content = path.read_text(encoding="utf-8")
-    path.write_text(content.replace('"flate-filter", ', ""), encoding="utf-8")
+    path.write_text(
+        content.replace(
+            "[features.flate-filter]",
+            '[features.flate-filter]\nedit = { status = "partial", missing = "Unassigned fixture.", '
+            'milestone = "Phase 4: Specification" }',
+        ),
+        encoding="utf-8",
+    )
     result = generate(root, "--check")
     assert result.returncode == 1
     assert "flate-filter.edit has no scoped work owner" in result.stderr
@@ -509,7 +516,13 @@ def test_a_claim_holds_only_when_every_applicable_dimension_in_scope_is_done(tmp
     assert "The claim holds." in held.stdout
     assert "Full inventory: " in held.stdout
     assert "5 of 5 applicable dimensions of 1 features done (100.0%)" in held.stdout
-    blocked = claim(copy_root(tmp_path / "b"), 'clauses = ["7.6.4", "7.4.4"]\n')
+    root = copy_root(tmp_path / "b")
+    mapped = json.loads((root / MAP).read_bytes())
+    for feature, dimension in (("flate-filter", "edit"), ("lzw-filter", "read")):
+        entry = next(row for row in mapped["features"] if row["feature"] == feature)
+        entry[dimension] = {"status": "partial", "missing": "Incomplete test fixture", "issue": 982}
+    (root / MAP).write_text(json.dumps(mapped))
+    blocked = claim(root, 'clauses = ["7.6.4", "7.4.4"]\n')
     assert blocked.returncode == 1
     assert "- flate-filter edit is partial" in blocked.stdout
     assert "- lzw-filter read is partial" in blocked.stdout
