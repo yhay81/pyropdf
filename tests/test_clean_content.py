@@ -237,8 +237,7 @@ APPEARANCE = _stream(
 )
 
 
-# The page content with its q closed: hayro draws appearances in the state
-# that an open q leaves, which cleaning closes, while Ghostscript does not.
+# Keep the appearance resource-cleaning fixture's graphics state balanced.
 BALANCED = _stream(SECOND.replace("Q\nQ\n", "Q\n", 1) + "Q\n")
 TWO_APPEARANCES = (
     "/Annots [<< /Type /Annot /Subtype /Square /Rect [20 40 60 60] /AP << /N 13 0 R >> >> "
@@ -261,6 +260,21 @@ def test_appearance_streams_are_cleaned_with_their_resources() -> None:
     assert set(appearance["Resources"]["Font"]) == {"F1"}
     assert _render(page) == before
     assert _render(pyropdf.open(doc.to_bytes()).pages[0]) == before
+
+
+@pytest.mark.spec("appearance-streams", "read", "edit")
+@pytest.mark.parametrize("incremental", [False, True])
+def test_stray_restore_preserves_appearances_before_and_after_cleaning(*, incremental: bool) -> None:
+    doc = pyropdf.open(build(annots=TWO_APPEARANCES, extra={13: APPEARANCE}))
+    balanced = pyropdf.open(build(annots=TWO_APPEARANCES, extra={5: BALANCED, 13: APPEARANCE}))
+    reference = balanced.pages[0].pixmap(background=(255, 255, 255))
+    assert reference.pixel(50, 150) == reference.pixel(130, 150) == (0, 255, 0)
+    assert _render(doc.pages[0]) == bytes(reference)
+
+    doc.pages[0].clean_contents()
+
+    assert _render(doc.pages[0]) == bytes(reference)
+    assert _render(pyropdf.open(doc.to_bytes(incremental=incremental)).pages[0]) == bytes(reference)
 
 
 @pytest.mark.skipif(shutil.which("gs") is None, reason="needs Ghostscript")
