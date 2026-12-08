@@ -36,10 +36,6 @@ const POLL_INTERVAL: u32 = 1024;
 /// The largest input slice scanned or copied without polling.
 const BYTE_POLL_INTERVAL: usize = 16 * 1024;
 
-/// Significant digits that make hayro-syntax read a real exactly: more than
-/// a `u64` holds, so that it reads them through Rust's parser.
-const EXACT_DIGITS: usize = 21;
-
 /// The digits of hexadecimal escapes and strings.
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -446,13 +442,7 @@ impl<'o, 'b> Writer<'o, 'b> {
     /// Writes `value`, a real number, in the shortest decimal that
     /// hayro-syntax reads back as the same `f64`.
     ///
-    /// Rust writes the shortest decimal that reads back as the same `f64`
-    /// through a correctly rounded parser, without an exponent. hayro-syntax
-    /// 0.8 reads a decimal of up to 19 significant digits as an integer
-    /// divided by a power of ten, which can round twice, and a longer one
-    /// through Rust's parser. When the shortest decimal reads back
-    /// differently, zeros after its last digit make it long enough for the
-    /// exact parser without changing its value.
+    /// Keep the decimal point for integer-valued reals, including signed zero.
     fn real(&mut self, value: f64) -> Result<()> {
         if !value.is_finite() {
             return Err(Error::malformed(format!(
@@ -463,12 +453,6 @@ impl<'o, 'b> Writer<'o, 'b> {
         self.display(value)?;
         if !self.out[start..].contains(&b'.') {
             self.push(b".0")?;
-        }
-        if reads_back(&self.out[start..], value) {
-            return Ok(());
-        }
-        for _ in significant_digits(&self.out[start..])..EXACT_DIGITS {
-            self.push(b"0")?;
         }
         if reads_back(&self.out[start..], value) {
             return Ok(());
@@ -492,14 +476,9 @@ impl<'o, 'b> Writer<'o, 'b> {
         let start = self.out.len();
         self.display(value)?;
         if self.out[start..].contains(&b'.') && !reads_back(&self.out[start..], value) {
-            for _ in significant_digits(&self.out[start..])..EXACT_DIGITS {
-                self.push(b"0")?;
-            }
-            if !reads_back(&self.out[start..], value) {
-                return Err(Error::malformed(format!(
-                    "hayro-syntax does not read the real {value} back exactly"
-                )));
-            }
+            return Err(Error::malformed(format!(
+                "hayro-syntax does not read the real {value} back exactly"
+            )));
         }
         Ok(())
     }
@@ -722,15 +701,6 @@ impl fmt::Write for Sink<'_, '_> {
 fn reads_back(text: &[u8], value: f64) -> bool {
     Number::from_bytes(text)
         .is_some_and(|number| !is_integer(number) && number.as_f64().to_bits() == value.to_bits())
-}
-
-/// Returns the number of digits in `text`, a decimal, from its first digit
-/// that is not zero.
-fn significant_digits(text: &[u8]) -> usize {
-    text.iter()
-        .filter(|byte| byte.is_ascii_digit())
-        .skip_while(|&&byte| byte == b'0')
-        .count()
 }
 
 /// Returns whether a name writes `byte` as itself: a regular character from
