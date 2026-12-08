@@ -242,25 +242,16 @@ fn reals_have_the_shortest_decimal_that_reads_back() {
 }
 
 #[test]
-fn reals_that_hayro_syntax_would_round_twice_are_padded_with_zeros() {
-    // hayro-syntax 0.8 reads the shortest decimal of these as an integer
-    // divided by a power of ten, which rounds twice and misses by one unit
-    // in the last place.
-    let cases: &[(f64, &[u8])] = &[
-        (519_188.221_071_372_04, b"519188.221071372040000"),
-        (-917_330.175_664_149_7, b"-917330.175664149700000"),
-        (1e-25, b"0.000000000000000000000000100000000000000000000"),
-    ];
-    for &(value, text) in cases {
-        let shortest = value.to_string();
-        let hayro = Number::from_bytes(shortest.as_bytes()).map(|number| number.as_f64());
-        assert_ne!(hayro, Some(value), "{shortest}");
-        assert_writes(&real(value), text);
+fn the_shortest_decimals_round_once_even_at_subnormal_magnitudes() {
+    for (value, text) in [
+        (519_188.221_071_372_04, "519188.22107137204"),
+        (-917_330.175_664_149_7, "-917330.1756641497"),
+        (1e-25, "0.0000000000000000000000001"),
+    ] {
+        assert_writes(&real(value), text.as_bytes());
     }
-    // The smallest subnormal has one significant digit after 323 zeros.
-    let tiny = canonical_bytes(&real(f64::from_bits(1)));
-    assert_eq!(significant_digits(&tiny), EXACT_DIGITS);
-    assert_eq!(parse(tiny), real(f64::from_bits(1)));
+    let smallest = format!("0.{}5", "0".repeat(323));
+    assert_writes(&real(f64::from_bits(1)), smallest.as_bytes());
 }
 
 #[test]

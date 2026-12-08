@@ -473,7 +473,12 @@ impl Handler {
             }
             return self.has_hayro_incompatible_crypt_stream(version, false, budget);
         }
-        if self.reader_password().is_err() {
+        let Ok(reader) = self.reader_password() else {
+            return Ok(true);
+        };
+        // hayro-syntax 0.10 encodes R2–R4 passwords as PDFDocEncoding (#1914),
+        // which differs from the store's raw UTF-8 bytes outside ASCII.
+        if self.revision <= 4 && !reader.is_ascii() {
             return Ok(true);
         }
         if self.version < 4 {

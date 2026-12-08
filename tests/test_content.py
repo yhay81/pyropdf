@@ -299,18 +299,18 @@ def test_malformed_inline_images_read_and_write_back(content: bytes) -> None:
     assert page.operations == operations
 
 
-def test_a_bi_that_names_no_image_is_read_as_an_operation() -> None:
-    operations = Operations.parse(b"BI /W 1 /H 1 ID \x00 Q")
+def test_an_unclosed_bi_stops_reading_and_stays_in_the_tail() -> None:
+    # hayro-syntax 0.10 (#1945) terminates iteration cleanly when `BI` has no
+    # matching `EI`, rather than reading image bytes as trailing operators.
+    content = b"BI /W 1 /H 1 ID \x00 Q"
+    operations = Operations.parse(content)
 
-    assert [operation.operator for operation in operations] == ["BI", "Q"]
-    assert operations[0] == Operations.parse(b"BI /W 1 /H 1 ID \x00 Q")[0]
-    assert not isinstance(operations[0], InlineImage)
+    assert list(operations) == []
+    assert operations.tail == content
+    assert operations.to_bytes() == content
     # A program still writes an inline image as InlineImage.
     with pytest.raises(ValueError, match="write an inline image as InlineImage"):
         Operation("BI", ())
-    # The operation read keeps its bytes among new operations.
-    edited = Operations([Operation("q"), *operations, Operation("Q")])
-    assert edited.to_bytes() == b"q\nBI /W 1 /H 1 ID \x00 Q\nQ"
 
 
 def test_content_around_inline_images_reads_without_raising() -> None:

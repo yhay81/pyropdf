@@ -8,7 +8,7 @@
 //!
 //! 1. ISO/TS 32003 AES-GCM (`AESV4`, #968).
 //! 2. Legacy pre-V5 public-key recipients (`adbe.pkcs7.s3`/`.s4`/V4 `.s5`, #937).
-//! 3. Non-UTF-8 legacy R2–R4 byte passwords (#1043).
+//! 3. Non-ASCII or non-UTF-8 legacy R2–R4 byte passwords (#1043, hayro#1914).
 //! 4. Explicit legacy `/Crypt` stream filters (`V2`/`AESV2`), indirect `/Crypt`
 //!    selectors, and independently keyed multi-recipient streams (#993).
 //!

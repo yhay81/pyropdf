@@ -171,7 +171,7 @@ def _shading_case(kind: int) -> None:
     assert isinstance(saved_pattern.interpret("Shading"), cls)
     extracted = check.pages[0].content().paths[0].fill
     assert isinstance(extracted, pyropdf.ShadingPattern)
-    assert extracted.shading_type == (4 if kind == 5 else kind)
+    assert extracted.shading_type == (4 if kind == 5 else 7 if kind == 6 else kind)
     _levels(base, lambda x: x)
     kept = pyropdf.open(base)
     kept.catalog["Marker"] = True

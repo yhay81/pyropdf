@@ -66,9 +66,10 @@ def stream_object(data: str, dictionary: str = "") -> str:
     return f"<< {dictionary} /Length {len(data.encode('latin-1'))} >>\nstream\n{data}\nendstream"
 
 
-def page_with(
+def page_with(  # noqa: PLR0913 - keyword-only fixture parameters
     content: str,
     *,
+    fonts: str = "",
     resources: str = "",
     objects: dict[int, str] | None = None,
     rotate: int = 0,
@@ -85,7 +86,7 @@ def page_with(
             1: "<< /Type /Catalog /Pages 2 0 R >>",
             2: (
                 "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] "
-                f"/Resources << /Font << /F1 5 0 R >> {resources} >> >>"
+                f"/Resources << /Font << /F1 5 0 R {fonts} >> {resources} >> >>"
             ),
             3: f"<< /Type /Page /Parent 2 0 R /Contents 4 0 R{rotation}{annotations} >>",
             4: stream_object(content),
@@ -728,7 +729,7 @@ def test_color_equality_hashing_pickle_and_canvas_round_trip() -> None:
 def test_text_run_writing_mode_reports_horizontal_and_vertical() -> None:
     page = page_with(
         "BT /FH 20 Tf 10 60 Td <65E5> Tj /FV 20 Tf 80 80 Td <65E5> Tj ET",
-        resources="/Font << /FH 6 0 R /FV 7 0 R >>",
+        fonts="/FH 6 0 R /FV 7 0 R",
         objects={
             6: (
                 "<< /Type /Font /Subtype /Type0 /BaseFont /MS-Gothic /Encoding /UniJIS-UCS2-H "
@@ -795,7 +796,7 @@ def test_font_ref_reports_object_identity_across_font_types() -> None:
     # Two distinct Type 3 fonts on one page keep separate xrefs and names.
     type3_page = page_with(
         "BT /T3A 20 Tf 10 50 Td (A) Tj /T3B 20 Tf 40 50 Td (A) Tj ET",
-        resources="/Font << /T3A 6 0 R /T3B 7 0 R >>",
+        fonts="/T3A 6 0 R /T3B 7 0 R",
         objects={
             6: (
                 "<< /Type /Font /Subtype /Type3 /Name /NamedT3 /FontBBox [0 0 1000 1000] "

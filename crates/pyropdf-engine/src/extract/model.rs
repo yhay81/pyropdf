@@ -38,13 +38,12 @@ use hayro::hayro_syntax::object::{Array, Dict, Name, Stream, String as PdfString
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::xref::XRef;
 use hayro::kurbo::{Affine, BezPath, Cap, Join, PathEl, Point, Rect, Shape};
-use hayro_font::Font;
 use pyropdf_store::budget::{Budget, BudgetVec, LimitCode};
 
 use super::images::{
     CapturedRaster, CapturedStencil, capture_raster_image, image_interpolate, pack_stencil_mask,
 };
-use super::stretch::{Stretches, without_stretch};
+use super::stretch::{StretchedFont, Stretches, without_stretch};
 use super::{
     DEFAULT_IMAGE_RESOLUTION, Error, extraction_context, image_color_space, jpeg_resolution,
 };
@@ -618,8 +617,7 @@ fn paint_tuple(paint: &Paint<'_>, budget: &Budget) -> Result<PaintTuple, Error> 
                     ShadingType::RadialAxial { axial: true, .. } => 2.0,
                     ShadingType::RadialAxial { .. } => 3.0,
                     ShadingType::TriangleMesh { .. } => 4.0,
-                    ShadingType::CoonsPatchMesh { .. } => 6.0,
-                    ShadingType::TensorProductPatchMesh { .. } => 7.0,
+                    ShadingType::PatchMesh { .. } => 7.0,
                     ShadingType::Dummy => 0.0,
                 };
                 let [a, b, c, d, e, f] = shading.matrix.as_coeffs();
@@ -1954,7 +1952,15 @@ impl<'a> Device<'a> for InkBounds {
         self.add(bbox.inflate(half_width, half_width));
     }
     fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
         if matches!(mode, DrawMode::Invisible) {
             return;
@@ -2041,11 +2047,7 @@ impl<'b> TilingCellCollector<'b> {
         push(&mut self.ops, op, "tiling pattern cell operations")
     }
 
-    fn cell_paint<'a>(
-        &mut self,
-        paint: &Paint<'a>,
-        is_stroke: bool,
-    ) -> Result<Option<CellPaint>, Error> {
+    fn cell_paint<'a>(&mut self, paint: &Paint<'a>) -> Result<Option<CellPaint>, Error> {
         match paint {
             Paint::Color(color) => {
                 let rgba = color.to_rgba().components().map(f64::from);
@@ -2098,7 +2100,7 @@ impl<'b> TilingCellCollector<'b> {
                         return Ok(None);
                     }
                     let opacity = opacity.clamp(0.0, 1.0);
-                    let cell = capture_tiling_cell(nested, is_stroke, self.depth + 1, self.budget)?;
+                    let cell = capture_tiling_cell(nested, self.depth + 1, self.budget)?;
                     if let Some(reason) = cell.refusal {
                         self.refusal = Some(reason);
                         return Ok(None);
@@ -2146,7 +2148,7 @@ impl<'b> TilingCellCollector<'b> {
 
         let (fill, even_odd, stroke) = match mode {
             DrawMode::Fill(rule) => {
-                let Some(paint) = self.cell_paint(&props.paint, false)? else {
+                let Some(paint) = self.cell_paint(&props.paint)? else {
                     return Ok(());
                 };
                 (Some(paint), *rule == FillRule::EvenOdd, None)
@@ -2156,7 +2158,7 @@ impl<'b> TilingCellCollector<'b> {
                 if !style.is_finite() {
                     return Ok(());
                 }
-                let Some(paint) = self.cell_paint(&props.paint, true)? else {
+                let Some(paint) = self.cell_paint(&props.paint)? else {
                     return Ok(());
                 };
                 self.budget
@@ -2187,7 +2189,7 @@ impl<'b> TilingCellCollector<'b> {
                 if !style.is_finite() {
                     return Ok(());
                 }
-                let Some(paint) = self.cell_paint(&props.paint, false)? else {
+                let Some(paint) = self.cell_paint(&props.paint)? else {
                     return Ok(());
                 };
                 self.budget
@@ -2279,6 +2281,8 @@ impl<'a> Device<'a> for TilingCellCollector<'_> {
         opacity: f32,
         mask: Option<SoftMask<'a>>,
         blend: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
     ) {
         let depth = self.group_depth;
         self.group_depth = self.group_depth.saturating_add(1);
@@ -2401,7 +2405,7 @@ impl<'a> Device<'a> for TilingCellCollector<'_> {
                     stencil.with_stencil(
                         |luma, paint| {
                             captured = Some((|| -> Result<_, Error> {
-                                let Some(fill) = this.cell_paint(paint, false)? else {
+                                let Some(fill) = this.cell_paint(paint)? else {
                                     return Ok(None);
                                 };
                                 let packed = pack_stencil_mask(&luma, interpolate, budget)?;
@@ -2434,7 +2438,6 @@ impl<'a> Device<'a> for TilingCellCollector<'_> {
 /// Captures a `TilingPattern` cell's painted operations in pattern space.
 fn capture_tiling_cell<'a>(
     tiling: &TilingPattern<'a>,
-    is_stroke: bool,
     depth: u8,
     budget: &Budget,
 ) -> Result<CapturedTilingCell, Error> {
@@ -2446,7 +2449,6 @@ fn capture_tiling_cell<'a>(
     let interpreted = tiling.interpret(
         &mut crate::render::DynDevice(&mut collector),
         Affine::IDENTITY,
-        is_stroke,
     );
     if let Some(error) = collector.error {
         return Err(error);
@@ -2891,7 +2893,7 @@ impl<'a, 'b, 'c, 's> ContentCollector<'a, 'b, 'c, 's> {
             return Ok(None);
         }
         let captured_tiling = match tiling {
-            Some(tiling) => Some(capture_tiling_cell(tiling, is_stroke, 0, self.budget)?),
+            Some(tiling) => Some(capture_tiling_cell(tiling, 0, self.budget)?),
             None => None,
         };
         let index = offset(self.paths.patterns.len())?;
@@ -3108,7 +3110,7 @@ impl<'a, 'b, 'c, 's> ContentCollector<'a, 'b, 'c, 's> {
         &mut self,
         run: &GlyphRun<'_, 'a>,
         font_key: u128,
-        stretching: Option<&Font<'a>>,
+        stretching: Option<&StretchedFont<'a>>,
         props: &DrawProps<'a>,
         mode: &DrawMode,
         completes_fill: bool,
@@ -3803,6 +3805,8 @@ impl<'a> Device<'a> for ContentCollector<'a, '_, '_, '_> {
         opacity: f32,
         mask: Option<SoftMask<'a>>,
         blend: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
     ) {
         self.pending = None;
         if self.kinds.any() {

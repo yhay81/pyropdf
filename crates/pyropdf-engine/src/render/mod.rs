@@ -68,8 +68,11 @@ impl<'a> Device<'a> for DynDevice<'_, 'a> {
         opacity: f32,
         mask: Option<SoftMask<'a>>,
         blend_mode: BlendMode,
+        isolated: bool,
+        knockout: bool,
     ) {
-        self.0.push_transparency_group(opacity, mask, blend_mode);
+        self.0
+            .push_transparency_group(opacity, mask, blend_mode, isolated, knockout);
     }
 
     fn pop_transparency_group(&mut self) {

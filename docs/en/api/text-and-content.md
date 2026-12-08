@@ -1139,7 +1139,9 @@ it during extraction. `Canvas.draw` samples it when repainting.
 A shading type of ISO 32000-2 §8.7.4.5.
 
 hayro reads free-form and lattice-form triangle meshes (types 4 and 5)
-into the same triangles, so both report `TRIANGLE_MESH`.
+into the same triangles, so both report `TRIANGLE_MESH`, and reads
+Coons and tensor-product patch meshes (types 6 and 7) into the same
+patch mesh, so both report `TENSOR_PATCH_MESH`.
 
 Members: `FUNCTION`, `AXIAL`, `RADIAL`, `TRIANGLE_MESH`, `COONS_PATCH_MESH`, `TENSOR_PATCH_MESH`.
 

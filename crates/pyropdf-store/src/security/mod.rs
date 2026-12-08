@@ -134,6 +134,10 @@ impl ReaderPassword<'_> {
     ) -> std::result::Result<hayro_syntax::Pdf, hayro_syntax::LoadPdfError> {
         hayro_syntax::Pdf::new_with_password(bytes, self.0)
     }
+
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.0.is_ascii()
+    }
 }
 
 impl Handler {

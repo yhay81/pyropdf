@@ -328,15 +328,14 @@ fn jpx_samples(data: &[u8], budget: &Budget) -> Result<RawSamples, DecodeError> 
     use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
 
     budget.poll()?;
-    let invalid = |error| {
+    fn invalid(error: impl std::fmt::Debug) -> DecodeError {
         DecodeError::Invalid(format!(
             "not a JPEG 2000 image the decoder reads: {error:?}"
         ))
-    };
+    }
     let settings = DecodeSettings {
         resolve_palette_indices: false,
-        strict: false,
-        target_resolution: None,
+        ..DecodeSettings::default()
     };
     let image = Image::new(data, &settings).map_err(invalid)?;
     let (width, height) = (image.width(), image.height());
@@ -359,7 +358,11 @@ fn jpx_samples(data: &[u8], budget: &Budget) -> Result<RawSamples, DecodeError> 
     budget.charge(LimitCode::MemorySize, expected)?;
     let decoded = (|| -> Result<RawSamples, DecodeError> {
         let mut context = DecoderContext::default();
-        let samples = image.decode(&mut context).map_err(invalid)?.data_u8();
+        let samples = image
+            .decode(&mut context)
+            .map_err(invalid)?
+            .data_u8()
+            .map_err(invalid)?;
         budget.poll()?;
         if samples.len() as u64 != expected {
             return Err(unexpected());

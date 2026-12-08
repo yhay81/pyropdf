@@ -348,7 +348,7 @@ fn a_name_whose_escape_is_not_hexadecimal_keeps_its_bytes() {
 
 #[test]
 fn bytes_that_begin_no_value_are_malformed_input() {
-    for source in [&b""[..], b")", b">>", b" 1"] {
+    for source in [&b""[..], b")", b"]", b"{", b"}", b">", b">>", b" 1"] {
         let error = Value::parse(&Bytes::from(source), &Budget::default()).unwrap_err();
         assert!(
             matches!(error.kind(), ErrorKind::Malformed(_)),

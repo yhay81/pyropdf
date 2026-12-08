@@ -80,12 +80,10 @@ fn plan_appearances(
     removed.try_reserve_exact(items.len())?;
     widgets.try_reserve_exact(items.len())?;
     let mut changed = false;
-    let mut drawing = true;
     for item in items.iter() {
         budget.poll()?;
         let resolved = reader.resolve(item)?;
         let Value::Dict(annotation) = &*resolved else {
-            drawing = false;
             keep.try_push(copy_for_edit(item, budget)?)?;
             continue;
         };
@@ -114,7 +112,7 @@ fn plan_appearances(
             Some(Value::Integer(flags)) => *flags,
             _ => 0,
         };
-        if drawing && flags & HIDDEN == 0 {
+        if flags & HIDDEN == 0 {
             drawn.try_push(copy_for_edit(item, budget)?)?;
         }
     }

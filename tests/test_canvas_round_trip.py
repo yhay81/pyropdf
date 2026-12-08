@@ -887,9 +887,9 @@ def test_draw_refuses_unretained_and_unsupported_tiling_patterns_without_writing
 def test_inline_image_and_tiling_pattern_enforce_budgets_atomically() -> None:
     # 1. Extraction enforces total_decompressed_size on inline images.
     big_inline_pdf = page_with(
-        "q 50 0 0 50 0 0 cm BI /W 128 /H 128 /BPC 8 /CS /G /F /Fl ID "
-        + zlib.compress(b"\x80" * (128 * 128)).decode("latin1")
-        + " EI Q"
+        "q 50 0 0 50 0 0 cm BI /W 128 /H 128 /BPC 8 /CS /G /F [/AHx /Fl] ID "
+        + zlib.compress(b"\x80" * (128 * 128)).hex()
+        + "> EI Q"
     ).document.to_bytes()
     limited_src = pyropdf.open(
         big_inline_pdf,
