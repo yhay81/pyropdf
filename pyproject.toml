@@ -62,15 +62,15 @@ dev = [
     { include-group = "wheel" },
     # pikepdf reads saved documents through its own parser in the consistency
     # harness.
-    "pikepdf>=10.18.2",
+    "pikepdf>=10.18.4",
     # pyHanko validates the signatures of doc.sign, with keys and
     # certificates from its dependency cryptography (tests/test_signing.py).
-    "pyhanko>=0.38.1",
+    "pyhanko>=0.38.2",
     "pytest>=9.2.0",
-    "ruff>=0.17.5",
+    "ruff>=0.17.6",
     # ty is pre-1.0 and its diagnostics change between releases; uv.lock pins
     # the version that CI runs.
-    "ty>=0.0.107",
+    "ty>=1.3.0",
     # The OCR tests run the models of the `ocr` extra.
     "pylopdf-ocr-models>=0.1.0,<0.2",
     # The layout tests run the model of the `layout` extra.
@@ -84,7 +84,7 @@ dev = [
 # The documentation site (mkdocs.yml, mkdocs.ja.yml), built in
 # .github/workflows/docs.yml.
 docs = [
-    "zensical>=0.1.2,<0.2",
+    "zensical>=0.1.5,<0.2",
 ]
 # Independent readers that tools/oracles.py compares saves with, outside CI.
 # pymupdf 2 depends on onnxruntime, which has no wheel for every Python here.

@@ -88,7 +88,7 @@ def test_the_row_view_indexes_slices_and_iterates_records() -> None:
     assert column.readonly
     assert column.format == "d"
     with pytest.raises(TypeError):
-        column[0] = 1.0  # ty: ignore[invalid-assignment]
+        column[0] = 1.0
     assert repr(chars) == f"<Chars {len(records)} rows>"
     assert hash(chars) == hash(page.chars())
 

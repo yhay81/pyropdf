@@ -39,7 +39,7 @@ permissions: {}
 env:
   # rust-toolchain.toml pins the same toolchain; tests/test_release.py checks
   # that the pins agree.
-  RUSTUP_TOOLCHAIN: 1.100.0
+  RUSTUP_TOOLCHAIN: 1.100.1
   CARGO_BUILD_JOBS: 2
 
 jobs:
@@ -146,16 +146,16 @@ jobs:
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.platform.target }}
-          rust-toolchain: "1.100.0"
+          rust-toolchain: "1.100.1"
           maturin-version: "1.16.0"
           args: ${{ steps.native.outputs.args }}
           manylinux: auto
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.9"
+          version: "0.13.13"
           enable-cache: false
       - name: Recompress the native abi3 wheel
         run: uv run --locked --only-group wheel --python 3.14 python tools/repack_wheel.py dist
@@ -219,7 +219,7 @@ jobs:
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.platform.target }}
-          rust-toolchain: "1.100.0"
+          rust-toolchain: "1.100.1"
           maturin-version: "1.16.0"
           args: ${{ steps.native.outputs.args }} -i python${{ matrix.python.version }}
           manylinux: auto
@@ -251,14 +251,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14.2"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24.13.0"
+          node-version: "24.23.0"
       - name: Build and smoke-test the installed Pyodide wheel
         run: bash tools/build_pyodide.sh
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.9"
+          version: "0.13.13"
           enable-cache: false
       - name: Verify requests through local Cloudflare workerd
         run: bash tools/cloudflare/smoke.sh local dist/*-pyemscripten_2026_0_wasm32.whl
@@ -305,7 +305,7 @@ jobs:
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: sdist
-          rust-toolchain: "1.100.0"
+          rust-toolchain: "1.100.1"
           maturin-version: "1.16.0"
           args: --out dist
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

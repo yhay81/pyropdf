@@ -305,6 +305,12 @@ opt-level = 2
 [profile.release.package.sha3]
 opt-level = "z"
 
+[profile.release.package.shake]
+opt-level = "z"
+
+[profile.release.package.sponge-cursor]
+opt-level = "z"
+
 [profile.release.package.keccak]
 opt-level = "z"
 
