@@ -686,7 +686,7 @@ impl<'doc> CmykDevice<'doc, '_, '_> {
                             }
                         }
                     }
-                    Pattern::Tiling(t) => match self.tiling_paint(t, bbox, is_stroke) {
+                    Pattern::Tiling(t) => match self.tiling_paint(t, bbox) {
                         Ok(Some((cmy_img, k_img, transform))) => {
                             paint_transform = path_transform.inverse() * transform;
                             (PaintType::Image(cmy_img), PaintType::Image(k_img))
@@ -822,7 +822,6 @@ impl<'doc> CmykDevice<'doc, '_, '_> {
         &self,
         t: &TilingPattern<'doc>,
         area: Rect,
-        is_stroke: bool,
     ) -> Result<Option<(VelloImage, VelloImage, Affine)>, LimitExceeded> {
         if area.is_zero_area() {
             return Ok(None);
@@ -876,11 +875,7 @@ impl<'doc> CmykDevice<'doc, '_, '_> {
                         break;
                     }
                     let offset = Affine::translate((f64::from(i) * x.step, f64::from(j) * y.step));
-                    t.interpret(
-                        &mut super::DynDevice(&mut sub),
-                        to_texture * offset,
-                        is_stroke,
-                    );
+                    t.interpret(&mut super::DynDevice(&mut sub), to_texture * offset);
                 }
                 if sub.error.is_some() {
                     break;
@@ -1426,6 +1421,8 @@ impl<'doc> Device<'doc> for CmykDevice<'doc, '_, '_> {
         opacity: f32,
         mask: Option<SoftMask<'doc>>,
         blend_mode: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
     ) {
         let mask = self.resolve_soft_mask(mask.as_ref());
         let blend = convert_blend_mode(blend_mode);
@@ -2644,6 +2641,8 @@ impl<'doc> Device<'doc> for SoftMaskDevice<'doc, '_, '_> {
         opacity: f32,
         _mask: Option<SoftMask<'doc>>,
         blend_mode: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
     ) {
         self.ctx.push_layer(
             None,

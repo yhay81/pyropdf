@@ -202,9 +202,9 @@ def test_flattening_draws_shared_annotations_on_every_page() -> None:
         assert _differing(pixmap, page.pixmap(dpi=72)) == 0
 
 
-def test_drawing_stops_where_rendering_stops() -> None:
-    # hayro stops reading /Annots at an entry that is no dictionary, so the
-    # square after it is not drawn before flattening, and not after it.
+def test_drawing_continues_past_a_non_dictionary_entry() -> None:
+    # hayro 0.10 uses Array::filter_iter for /Annots (#1935), skipping non-dict
+    # entries so the square after 42 is drawn before flattening and after it.
     doc = pyropdf.open(
         build_raw_pdf(
             {
@@ -218,6 +218,7 @@ def test_drawing_stops_where_rendering_stops() -> None:
     )
     page = doc.pages[0]
     before = page.pixmap(dpi=72)
+    assert before.pixel(50, 50)[:3] == (255, 0, 0)
 
     doc.flatten()
 

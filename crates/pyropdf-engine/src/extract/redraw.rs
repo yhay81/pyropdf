@@ -3,6 +3,7 @@
 use hayro::hayro_interpret::font::GlyphRun;
 use hayro::hayro_syntax::object::{Array, Dict, Name, Stream};
 use hayro::kurbo::Affine;
+use hayro_font::CharCode;
 
 use super::Error;
 use super::model::with_capacity;
@@ -114,7 +115,11 @@ pub(super) fn capture<'a>(
     for glyph in run.glyphs() {
         budget.poll()?;
         let code = glyph.char_code();
-        let stretch = font.glyph_stretch(font.map_code(code), code);
+        let char_code = CharCode {
+            value: code,
+            len: width,
+        };
+        let stretch = font.glyph_stretch(font.map_code(char_code), char_code);
         if !stretch.is_finite() || stretch == 0.0 || code >= 1u32 << (u32::from(width) * 8) {
             return Ok(refusal(
                 "the character code or font stretch cannot be reproduced",
@@ -125,7 +130,7 @@ pub(super) fn capture<'a>(
         let matrix = transform
             * glyph.transform()
             * Affine::scale_non_uniform(stretch.recip(), 1.0)
-            * Affine::translate(-font.origin_displacement(code))
+            * Affine::translate(-font.origin_displacement(char_code))
             * Affine::scale(1000.0);
         if !matrix.is_finite() {
             return Ok(refusal("the glyph's text matrix is not finite"));

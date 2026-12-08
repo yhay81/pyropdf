@@ -38,7 +38,7 @@ pub use filters::{FilterLookup, decode_inline_filters};
 pub use read::MAX_NESTING;
 #[cfg(test)]
 pub(crate) use read::PARSES;
-pub(crate) use read::is_integer;
+pub(crate) use read::{is_integer, parse_top_level};
 
 /// A PDF value: an object, or an element of one.
 #[derive(Clone, Debug, PartialEq)]

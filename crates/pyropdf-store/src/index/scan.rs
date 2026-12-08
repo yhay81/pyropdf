@@ -363,7 +363,7 @@ fn objects<'b>(
                     object.has_media_box = dict.contains_key(b"MediaBox");
                 }
             }
-        } else if guard(|| MaybeRef::<syntax::Object<'_>>::from_bytes(value)).is_some() {
+        } else if guard(|| crate::value::parse_top_level(value)).is_some() {
             object.valid = true;
         } else if next < headers.len()
             && failed_scan_budget > 0
@@ -518,7 +518,7 @@ fn recover_value_past_strings(
         scan_pos = close_pos;
         scan_end = headers.get(cur_next).map_or(bytes.len(), |&(p, _)| p);
         let extended = &bytes[body..scan_end.max(body)];
-        if guard(|| MaybeRef::<syntax::Object<'_>>::from_bytes(extended)).is_some() {
+        if guard(|| crate::value::parse_top_level(extended)).is_some() {
             return Ok(Some((cur_next, close_pos)));
         }
     }

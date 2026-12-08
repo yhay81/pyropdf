@@ -15,14 +15,13 @@ use hayro::hayro_syntax::object::dict::keys::ACTUAL_TEXT;
 use hayro::hayro_syntax::object::{Dict, String as PdfString};
 use hayro::hayro_syntax::page::Page;
 use hayro::kurbo::{Affine, BezPath, Point, Rect};
-use hayro_font::Font;
 use pyropdf_store::LimitExceeded;
 use pyropdf_store::budget::{Budget, BudgetVec, LimitCode};
 
 use super::{Fallback, RasterError};
 use crate::bridge::Bridged;
 use crate::display::Display;
-use crate::extract::stretch::{Stretches, without_stretch};
+use crate::extract::stretch::{StretchedFont, Stretches, without_stretch};
 
 /// The opening `<g>` element of the invisible selectable text overlay.
 ///
@@ -380,7 +379,7 @@ impl<'a, 'b> TextLayerCollector<'a, 'b> {
         &mut self,
         glyphs: &[PositionedGlyph<'a>],
         transform: Affine,
-        stretching: Option<&Font<'a>>,
+        stretching: Option<&StretchedFont<'a>>,
         writing_mode: WritingMode,
     ) {
         let Some(actual) = self.actual_text.as_mut() else {
@@ -546,7 +545,14 @@ impl<'a> Device<'a> for TextLayerCollector<'a, '_> {
         self.pending_fill.clear();
     }
 
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
         self.pending_fill.clear();
     }
 
@@ -632,7 +638,7 @@ fn next_glyph_origin<'a>(
     origin: Point,
     chunk_inv: Affine,
     transform: Affine,
-    stretching: Option<&Font<'a>>,
+    stretching: Option<&StretchedFont<'a>>,
     writing_mode: WritingMode,
 ) -> Point {
     let fallback = glyph_advance_vec(glyph, writing_mode);

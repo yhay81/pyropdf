@@ -103,7 +103,9 @@ class ShadingType(enum.IntEnum):
     """A shading type of ISO 32000-2 §8.7.4.5.
 
     hayro reads free-form and lattice-form triangle meshes (types 4 and 5)
-    into the same triangles, so both report :attr:`TRIANGLE_MESH`.
+    into the same triangles, so both report :attr:`TRIANGLE_MESH`, and reads
+    Coons and tensor-product patch meshes (types 6 and 7) into the same
+    patch mesh, so both report :attr:`TENSOR_PATCH_MESH`.
     """
 
     FUNCTION = 1

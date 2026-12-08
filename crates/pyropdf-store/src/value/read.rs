@@ -84,9 +84,7 @@ impl Value {
             // An indexed body can itself be a reference or a stream. Reading
             // Object at the top level lets hayro distinguish a stream from
             // a dictionary embedded inside another value.
-            let object = ObjRef::from_bytes(source)
-                .map(MaybeRef::Ref)
-                .or_else(|| Object::from_bytes(source).map(MaybeRef::NotRef));
+            let object = parse_top_level(source);
             budget.poll()?;
             let object = object
                 .ok_or_else(|| Error::malformed("the bytes do not begin with a PDF value"))?;
@@ -682,6 +680,22 @@ fn length_object(bytes: &[u8]) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// Parses one top-level PDF object or indirect reference from the start of
+/// `bytes`, returning `None` for stray closing delimiters or braces.
+///
+/// hayro-syntax 0.10 treats stray `)`, `]`, `{`, `}`, and solitary `>` as
+/// `Null` inside `Object::read` so containers can recover from misplaced
+/// delimiters, which would otherwise let unparseable top-level object stubs
+/// parse as `null`.
+pub(crate) fn parse_top_level(bytes: &[u8]) -> Option<MaybeRef<Object<'_>>> {
+    if matches!(bytes.first(), Some(b')' | b']' | b'{' | b'}' | b'>')) {
+        return None;
+    }
+    ObjRef::from_bytes(bytes)
+        .map(MaybeRef::Ref)
+        .or_else(|| Object::from_bytes(bytes).map(MaybeRef::NotRef))
 }
 
 /// Returns the value of a reference that hayro-syntax read.

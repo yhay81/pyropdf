@@ -912,7 +912,9 @@ pub(super) fn is_jpx(data: &[u8]) -> bool {
 pub(super) fn decode_jpx(data: &[u8]) -> Result<Decoded, String> {
     use hayro_jpeg2000::{ColorSpace, DecodeSettings, DecoderContext, Image};
 
-    let invalid = |error| format!("not a JPEG 2000 image the decoder reads: {error:?}");
+    fn invalid(error: impl std::fmt::Debug) -> String {
+        format!("not a JPEG 2000 image the decoder reads: {error:?}")
+    }
     let image = Image::new(data, &DecodeSettings::default()).map_err(invalid)?;
     let (width, height) = (image.width(), image.height());
     check_size(width, height)?;
@@ -940,7 +942,11 @@ pub(super) fn decode_jpx(data: &[u8]) -> Result<Decoded, String> {
     };
     let alpha = image.has_alpha();
     let mut context = DecoderContext::default();
-    let samples = image.decode(&mut context).map_err(invalid)?.data_u8();
+    let samples = image
+        .decode(&mut context)
+        .map_err(invalid)?
+        .data_u8()
+        .map_err(invalid)?;
     let layout = Layout {
         width,
         height,
