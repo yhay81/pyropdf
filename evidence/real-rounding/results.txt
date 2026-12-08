@@ -1,0 +1,27 @@
+$ evidence/real-rounding/run.sh <hayro main> <patched hayro>   # Apple M-series, arm64, rustc 1.99.1 (58cf8f9c3 2026-10-13)
+== a553afcb Remove logging (#1648)
+input                          ns/num  ns/op'd   misread
+integers below 2000              8.27    15.20         -
+{:.3} in +-1000                  7.27    16.66         -
+shortest, uniform in +-1e6      15.31    22.64    10.33%
+shortest, random bits          401.79   580.70    44.09%
+== a9560d8e hayro-syntax: Read reals as the correctly rounded f64
+input                          ns/num  ns/op'd   misread
+integers below 2000              8.30    14.60         -
+{:.3} in +-1000                  7.17    16.35         -
+shortest, uniform in +-1e6      31.47    46.96     0.00%
+shortest, random bits          482.90   669.47     0.00%
+
+$ evidence/real-rounding/run.sh <hayro 0.9.0> <hayro 0.10.0>   # Apple M-series, arm64, rustc 1.100.0 (ad9c30ae2 2026-11-02)
+== 394e4a0d hayro-interpret: Expose the font dictionary of a glyph run
+input                          ns/num  ns/op'd   misread
+integers below 2000              8.44    15.39         -
+{:.3} in +-1000                  7.31    16.91         -
+shortest, uniform in +-1e6      15.46    23.58    10.33%
+shortest, random bits          408.85   582.46    44.09%
+== 4bff1911 hayro-interpret: Expose the font dictionary of a glyph run
+input                          ns/num  ns/op'd   misread
+integers below 2000              8.54    16.07         -
+{:.3} in +-1000                  7.33    16.80         -
+shortest, random bits          488.95   671.77     0.00%
+shortest, uniform in +-1e6      32.80    47.48     0.00%
