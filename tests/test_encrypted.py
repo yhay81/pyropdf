@@ -587,6 +587,8 @@ def test_recipient_engine_reference_pages(fixture: str) -> None:
                 assert len(page.content().items) == len(ref_page.content().items)
                 if expected:
                     with pytest.raises(pyropdf.LimitError):
+                        ref_page.text(max_glyphs=1)
+                    with pytest.raises(pyropdf.LimitError):
                         page.text(max_glyphs=1)
                 return rendered
 
