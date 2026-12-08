@@ -501,8 +501,8 @@ class Stream(Dictionary):
         tuple names a chain in decoding order. Supply one decode parameter mapping
         for a name or one mapping or ``None`` per filter in a chain. LZW accepts
         ``EarlyChange``; Flate and LZW accept TIFF and PNG predictor parameters.
-        Predictors currently support up to 255 bits per pixel. TIFF predictor
-        rows must fill whole bytes so every row can be read back.
+        Each row occupies a whole number of bytes. Pad the last byte of packed
+        TIFF rows when their samples do not end at a byte boundary.
         A leading ``/Crypt`` filter keeps the same recipients and shared security
         parameters. An unchanged filter chain keeps its indirect declarations.
         """
