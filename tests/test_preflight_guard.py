@@ -446,15 +446,20 @@ def test_f4_preflight_memo_hits_and_edit_invalidation() -> None:
 
 def test_opt_out_when_max_object_depth_is_none() -> None:
     """When DocumentLimits.max_object_depth is None, the pre-flight guard is disabled."""
-    # Use a vector that hayro itself caps safely without crashing (Form cycle / 600-deep content).
+    # Verify vectors that hayro 0.10.0 itself caps safely without crashing (#1242).
     form_cycle_pdf = _make_form_xobject_cycle()
     content_600_pdf = _make_content_operand_depth(600)
+    tiling_cycle_pdf = _make_tiling_pattern_cycle()
+    tiling_2000_pdf = _make_tiling_pattern_chain(2_000)
+    type3_cycle_pdf = _make_type3_glyph_cycle()
+    type3_2000_pdf = _make_type3_glyph_chain(2_000)
 
-    with pyropdf.open(form_cycle_pdf, limits=DocumentLimits(max_object_depth=None)) as doc:
-        _ = doc.pages[0].text()
-        _ = doc.pages[0].pixmap(dpi=18)
-        _ = doc.pages[0].svg()
-        assert _preflight_counts(doc) == (0, 0)
+    for safe_pdf in (form_cycle_pdf, tiling_cycle_pdf, tiling_2000_pdf, type3_cycle_pdf, type3_2000_pdf):
+        with pyropdf.open(safe_pdf, limits=DocumentLimits(max_object_depth=None)) as doc:
+            _ = doc.pages[0].text()
+            _ = doc.pages[0].pixmap(dpi=18)
+            _ = doc.pages[0].svg()
+            assert _preflight_counts(doc) == (0, 0)
 
     with pyropdf.open(content_600_pdf, limits=DocumentLimits(max_object_depth=None)) as doc:
         _ = doc.pages[0].text()
