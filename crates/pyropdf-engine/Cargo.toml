@@ -38,18 +38,19 @@ rten-tensor = "0.28.0"
 # a callback outside pyropdf.
 cms = { version = "0.3.0-rc.2", default-features = false }
 der = { version = "0.8.3", features = ["alloc", "derive", "oid", "pem"] }
-x509-cert = { version = "0.3.0", default-features = false, features = ["pem"] }
+x509-cert = { version = "0.3.1", default-features = false, features = ["pem"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pem"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pem"] }
 # Encrypted PKCS#8 keys and the PBES2 bags of PKCS#12, and the HMAC of a
 # PKCS#12 file's MAC.
 pkcs8 = { version = "0.11.0", features = ["encryption", "pem"] }
 # The same byte search as hayro-syntax, used for bounded signature placeholder scans.
-memchr = "2.8.3"
-sha2 = "0.11.1"
-sha3 = { version = "0.11.0", default-features = false }
+memchr = "2.8.4"
+sha2 = "0.11.3"
+sha3 = { version = "0.12.0", default-features = false }
+shake = { version = "0.1.0", default-features = false }
 hmac = "0.13.0"
-harfrust = "0.16.0"
+harfrust = "0.16.2"
 unicode-script = "0.5.9"
 # PNG output of Pixmap and PNG input of Pixmap and image replacement, the
 # versions that hayro and the store already pull in.
@@ -58,7 +59,7 @@ png = "0.18.1"
 # JPEG output of Pixmap, doc.render, and image rewriting, as pylopdf encodes it.
 jpeg-encoder = "0.7.1"
 # Lossless JPEG 2000 Part 1 encoding for JPXDecode image XObjects.
-j2k-native = { version = "0.14.0", default-features = false, features = ["std"] }
+j2k-native = { version = "0.15.0", default-features = false, features = ["std"] }
 # JPEG input of Pixmap.from_bytes and image samples, the version that hayro
 # already pulls in.
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }

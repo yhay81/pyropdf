@@ -341,7 +341,7 @@ def test_the_row_view_indexes_slices_and_iterates_records() -> None:
     assert (paths.column("fill_red").format, paths.column("fill_red").itemsize) == ("f", 4)
     assert (paths.column("fill_pattern").format, paths.column("verb").format) == ("i", "B")
     with pytest.raises(TypeError):
-        column[0] = 1.0  # ty: ignore[invalid-assignment]
+        column[0] = 1.0
     assert repr(paths) == f"<Paths {len(records)} rows>"
     assert hash(paths) == hash(_drawn_page().paths())
     assert paths == _drawn_page().paths()

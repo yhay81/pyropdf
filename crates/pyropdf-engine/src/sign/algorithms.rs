@@ -2,7 +2,8 @@
 
 use der::asn1::ObjectIdentifier;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use sha3::{Sha3_256, Sha3_384, Sha3_512, Shake256};
+use sha3::{Sha3_256, Sha3_384, Sha3_512};
+use shake::Shake256;
 use x509_cert::Certificate;
 
 use super::{EC_PUBLIC_KEY, Error, PRIME256V1, RSA_ENCRYPTION, SECP384R1};
@@ -111,7 +112,7 @@ impl DigestAlgorithm {
             Self::Sha3_384 => fixed::<Sha3_384, _>(parts, poll),
             Self::Sha3_512 => fixed::<Sha3_512, _>(parts, poll),
             Self::Shake256 => {
-                use sha3::digest::{ExtendableOutput, Update};
+                use shake::digest::{ExtendableOutput, Update};
                 let mut hash = Shake256::default();
                 update_chunks(parts, poll, |chunk| hash.update(chunk))?;
                 #[expect(
